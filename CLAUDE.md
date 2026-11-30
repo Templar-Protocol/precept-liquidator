@@ -1806,11 +1806,18 @@ three ways, all reconciled** (`docs/specs/2026-11-09-precept-v0.1.1-reconciliati
 
 ## Workflow
 
-1. Branch → PR against `main`.
-2. CI must be green: fmt, clippy, unit tests, docs, `cargo-deny`, Docker build,
+1. Check open PRs (including drafts) first with
+   `gh pr list --state open --limit 100 --json number,title,author,isDraft,headRefName,baseRefName`
+   (and in `Templar-Protocol/precept` or `Templar-Protocol/precept-backend` when
+   touching shared pool or API surfaces; fall back to
+   `git fetch --prune && git branch -r` if `gh` is unavailable). Stop and
+   coordinate if an open or draft PR already covers the same change or retires
+   code you are editing.
+2. Branch → PR against `main`.
+3. CI must be green: fmt, clippy, unit tests, docs, `cargo-deny`, Docker build,
    invariants, shellcheck.
-3. Unresolved review threads block the merge; there are no required approvals.
-4. Releases are tags `vX.Y.Z`, which publish a GHCR image and a GitHub Release.
+4. Unresolved review threads block the merge; there are no required approvals.
+5. Releases are tags `vX.Y.Z`, which publish a GHCR image and a GitHub Release.
 
 ## Where things live
 
