@@ -523,6 +523,12 @@ pub struct Auctioneer<'a> {
     /// kept for this: clearing it is what stops `act` from running again, and
     /// a dropped alert must not cause a second creation.
     pending_alerts: Arc<Mutex<BTreeMap<(String, String), Notification>>>,
+    /// Accounts in the most recent [`Auctioneer::decide`] batch whose dropped
+    /// eligibility alert overflowed `MAX_PENDING_ALERTS`. Drained by
+    /// `recheck_batch_with`: alert-only moves those accounts' recheck flags
+    /// forward so they stay eligible for retry once permits free up, while
+    /// trading mode ignores the set so alert backpressure never re-runs `act`.
+    overflowed_alerts: Arc<Mutex<BTreeSet<String>>>,
 }
 
 fn eligible_position(
@@ -638,7 +644,21 @@ impl<'a> Auctioneer<'a> {
             network_passphrase: String::new(),
             pool_names: BTreeMap::new(),
             pending_alerts: Arc::new(Mutex::new(BTreeMap::new())),
+            overflowed_alerts: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    /// Takes the accounts from the last [`Auctioneer::decide`] batch whose
+    /// dropped eligibility alert could not fit in `pending_alerts` (bounded by
+    /// `MAX_PENDING_ALERTS`). Alert-only mode moves their recheck flags
+    /// forward instead of clearing them so those borrowers remain eligible for
+    /// retry once permits free up; trading mode drains and ignores the set.
+    pub(crate) fn take_overflowed_alerts(&self) -> BTreeSet<String> {
+        let mut overflowed = self
+            .overflowed_alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *overflowed)
     }
 
     /// Sends eligibility alerts a previous tick could not hand to the
@@ -725,6 +745,10 @@ impl<'a> Auctioneer<'a> {
         users: &[TrackedUser],
         tick: LedgerTick,
     ) -> Result<Vec<(String, Decision)>, AuctioneerError> {
+        self.overflowed_alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         if users.is_empty() {
             return Ok(Vec::new());
         }
@@ -841,6 +865,10 @@ impl<'a> Auctioneer<'a> {
             if queued.contains_key(&key) || queued.len() < MAX_PENDING_ALERTS {
                 queued.insert(key, notification);
             } else {
+                self.overflowed_alerts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(account.to_string());
                 tracing::warn!(
                     pool,
                     account,

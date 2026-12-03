@@ -1599,6 +1599,7 @@ async fn recheck_batch_with(
             return Ok(());
         }
     };
+    let overflowed_alerts = auctioneer.take_overflowed_alerts();
     // The borrowers `decide` skipped: it logs each one's own failure and
     // leaves it out of the result. Moved forward before anything is acted
     // on, so the shutdown check below cannot leave them holding the
@@ -1642,13 +1643,12 @@ async fn recheck_batch_with(
                 .await?;
             }
             RecheckAction::AlertOnly => {
-                clear_recheck_if_flagged(
-                    store,
-                    pool,
-                    &account,
-                    flagged_at.get(account.as_str()).copied(),
-                )
-                .await?;
+                let flag = flagged_at.get(account.as_str()).copied();
+                if overflowed_alerts.contains(&account) {
+                    move_flag_forward(store, pool, &account, flag, tick).await?;
+                } else {
+                    clear_recheck_if_flagged(store, pool, &account, flag).await?;
+                }
             }
         }
     }
@@ -6645,6 +6645,185 @@ mod tests {
             !state.gate.unlocked,
             "alert-only must never observe or unlock the submission gate"
         );
+        Ok(())
+    }
+
+    /// When more than 64 distinct eligibility alerts drop while every notifier
+    /// permit is occupied, alert-only keeps the first 64 in the retry buffer
+    /// and moves each overflowed borrower's recheck flag forward so it stays
+    /// eligible for retry once permits free up.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn alert_only_overflowed_dropped_alerts_keep_recheck_flag(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        use crate::notifier::{Delivery, NotificationChannel, NotifyError, NOTIFY_IN_FLIGHT};
+
+        struct Hold {
+            sent: Mutex<Vec<Notification>>,
+            release: Arc<tokio::sync::Notify>,
+            released: AtomicBool,
+        }
+
+        impl NotificationChannel for Arc<Hold> {
+            fn name(&self) -> &'static str {
+                "hold"
+            }
+
+            fn send<'a>(
+                &'a self,
+                notification: &'a Notification,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+                Box::pin(async move {
+                    loop {
+                        let notified = self.release.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.released.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    self.sent
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(notification.clone());
+                    Ok(())
+                })
+            }
+        }
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let hold = Arc::new(Hold {
+            sent: Mutex::new(Vec::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            released: AtomicBool::new(false),
+        });
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&hold)),
+            std::time::Duration::from_hours(24),
+        ));
+        for index in 0..NOTIFY_IN_FLIGHT {
+            assert_eq!(
+                notifier.notify(Notification {
+                    kind: NotificationKind::RpcFailing,
+                    severity: Severity::High,
+                    pool: format!("hold-{index}"),
+                    account: None,
+                    message: "hold".to_string(),
+                }),
+                Delivery::Queued
+            );
+        }
+
+        let instruments = Instruments {
+            metrics: Arc::new(Metrics::new()),
+            notifier: Arc::clone(&notifier),
+        };
+        let auctioneer = Auctioneer::new(&client, &store, auctioneer_config(), None).with_alerts(
+            Arc::clone(&notifier),
+            crate::config::NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        let (_flag, shutdown) = watch::channel(false);
+        let tick = harness::fixture_tick();
+
+        // 65 distinct borrowers: the first 64 fit in `pending_alerts` and
+        // clear their flags; the 65th overflows and moves its flag forward.
+        let accounts: Vec<String> = (100_u8..165_u8).map(synthetic_account).collect();
+        for account in &accounts {
+            store
+                .upsert_user(&tracked_user(account, tick.sequence))
+                .await
+                .expect("seed user");
+            store
+                .flag_recheck(harness::POOL, account, tick.sequence)
+                .await
+                .expect("flag");
+            let batch = store
+                .users_needing_recheck(harness::POOL, 1)
+                .await
+                .expect("read flagged");
+            assert_eq!(batch.len(), 1);
+            assert_eq!(&batch[0].account, account);
+            script_snapshot_bad_debt(&rpc, account);
+            recheck_batch_with(
+                &auctioneer,
+                &store,
+                harness::POOL,
+                &batch,
+                tick,
+                RecheckAction::AlertOnly,
+                &shutdown,
+                &instruments,
+            )
+            .await
+            .expect("alert-only recheck");
+        }
+
+        let overflow = accounts.last().expect("65th account");
+        let remaining = store
+            .users_needing_recheck(harness::POOL, 10)
+            .await
+            .expect("remaining flagged");
+        assert_eq!(
+            remaining.len(),
+            1,
+            "only the overflowed borrower stays flagged"
+        );
+        assert_eq!(&remaining[0].account, overflow);
+        assert_eq!(
+            remaining[0].recheck_ledger,
+            Some(tick.sequence + 1),
+            "overflowed borrower moved forward for retry"
+        );
+
+        // Once permits free up, retrying the buffer plus re-running the
+        // flagged borrower delivers every one of the 65 alerts.
+        hold.released.store(true, Ordering::SeqCst);
+        hold.release.notify_waiters();
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        for _ in 0..8 {
+            auctioneer.retry_dropped_alerts();
+            assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        }
+        script_snapshot_bad_debt(&rpc, overflow);
+        recheck_batch_with(
+            &auctioneer,
+            &store,
+            harness::POOL,
+            &remaining,
+            LedgerTick {
+                sequence: tick.sequence + 1,
+                close_time: tick.close_time,
+            },
+            RecheckAction::AlertOnly,
+            &shutdown,
+            &instruments,
+        )
+        .await
+        .expect("retry overflowed borrower");
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        assert!(store
+            .users_needing_recheck(harness::POOL, 10)
+            .await
+            .expect("cleared after delivery")
+            .is_empty());
+        let delivered: BTreeSet<String> = hold
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|note| note.kind == NotificationKind::PositionEligible)
+            .filter_map(|note| note.account.clone())
+            .collect();
+        assert_eq!(delivered.len(), 65, "all 65 distinct alerts delivered");
         Ok(())
     }
 

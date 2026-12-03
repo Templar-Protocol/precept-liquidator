@@ -150,11 +150,13 @@ it make a decision — a busy pool costs a real seed pass, which the log
 shows starting and finishing. What to watch:
 
 - **Logs.** The first line names whether it is armed
-  (`dry_run = <bool>` and either "dry-run: no transaction will be
-  submitted" or "LIVE: transactions will be submitted"). After that,
-  watch for a decision naming a borrower, a planned liquidation percent,
-  and a planned fill — the same log lines an armed run would produce, one
-  step earlier.
+  (`dry_run = <bool>`, `alert_only = <bool>`) followed by one of three
+  banners: `"alert-only: watching for liquidatable positions; the
+  auctioneer, filler and unwind are not started"`, `"dry-run: no
+  transaction will be submitted"`, or `"LIVE: transactions will be
+  submitted"`. After that, in dry-run or live mode, watch for a decision
+  naming a borrower, a planned liquidation percent, and a planned fill —
+  the same log lines an armed run would produce, one step earlier.
 - **`/metrics`**, if `PORT` or `HTTP_PORT` is set: `creations_total` and
   `fills_total` count dry-run attempts exactly like armed ones (the
   `result` label is `attempted` either way — dry-run never reaches
