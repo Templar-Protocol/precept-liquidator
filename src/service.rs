@@ -186,16 +186,17 @@ impl Instruments {
 }
 
 /// What [`Service::check_config`] prints for one pool: how many reserves it
-/// has and which backstop it reports, once `validate` has confirmed every
-/// pool agrees on the backstop and can price and collateralise its primary
-/// asset.
+/// has and which backstop it reports, once `validate_pools` has confirmed
+/// the pool can price and collateralise its primary asset (and, outside
+/// alert-only mode, that every configured pool agrees on one backstop).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolValidation {
     /// The pool contract.
     pub pool: String,
     /// How many reserves the pool lists.
     pub reserves: usize,
-    /// The backstop contract every pool must agree on.
+    /// The backstop contract this pool reports (must match across pools
+    /// when `require_shared_backstop` is set, i.e. outside alert-only mode).
     pub backstop: String,
 }
 
