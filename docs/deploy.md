@@ -172,6 +172,20 @@ A dry run's decisions are still written to the store's `creations` and
 `fills` audit tables (with `dry_run = true`), so what it would have done
 is durable and reviewable, not just a log line that scrolled past.
 
+### Alert-only
+
+`ALERT_ONLY=true` is the locked watch: `DRY_RUN` must stay `true`, and
+`FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY` must both be unset or the
+process exits `2` before it follows a pool. The auctioneer, the filler
+and unwind are not started, and no submission queue is spawned. The
+poller and tracker still run. A borrower whose health factor is at or
+below `LIQ_HF_THRESHOLD` raises `position_eligible` through the same
+Telegram notifier a normal run uses — one message per pool, account and
+kind, on `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (24 by default). That
+alert also fires from a normal run. The README's alert-only section is
+the runbook: token and chat id, RPC key, `ALERT_ONLY`, `DRY_RUN`, and
+the pools file.
+
 ## 5. Arm it
 
 Arming means the bot signs and sends. Do this only once a dry run's

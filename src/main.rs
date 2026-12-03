@@ -42,11 +42,16 @@ async fn main() {
     // log is whether it is armed.
     tracing::info!(
         dry_run = args.dry_run,
+        alert_only = args.alert_only,
         version = env!("CARGO_PKG_VERSION"),
         "precept-liquidator starting"
     );
 
-    if args.dry_run {
+    if args.alert_only {
+        tracing::info!(
+            "alert-only: watching for liquidatable positions; the auctioneer, filler and unwind are not started"
+        );
+    } else if args.dry_run {
         tracing::info!("dry-run: no transaction will be submitted");
     } else {
         tracing::warn!("LIVE: transactions will be submitted");

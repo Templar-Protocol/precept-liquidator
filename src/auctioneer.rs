@@ -34,6 +34,7 @@
 //! its own doc for why losing them on a restart is cheap.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use stellar_xdr::Operation;
 
@@ -44,7 +45,11 @@ use crate::chain::xdr::{AuctionType, FillPercent};
 use crate::chain::{ChainError, TxHash, TxOutcome};
 use crate::ledger::LedgerTick;
 use crate::math::liquidation::{plan_liquidation, position_values, LiquidationPlan};
-use crate::math::{div_floor, mul_floor, MathError, OraclePrices, Reserve, SCALAR_7};
+use crate::math::{div_floor, mul_ceil, mul_floor, MathError, OraclePrices, Reserve, SCALAR_7};
+use crate::notifier::{
+    position_eligible_message, Delivery, EligiblePosition, Holding, Notification, NotificationKind,
+    Notifier, Severity,
+};
 use crate::queue::{QueueError, Submission, SubmissionQueue, CREATION_RETRIES};
 use crate::store::{
     CreationKind, CreationRecord, Side, Store, StoreError, TrackedAuction, TrackedUser,
@@ -482,6 +487,114 @@ pub struct Auctioneer<'a> {
     /// unsimulated rather than asking a contract with no source account to
     /// ask as.
     submitter: Option<Submitter<'a>>,
+    /// Where a position at or below the liquidation threshold is reported.
+    /// `None` from [`Auctioneer::new`]; [`Auctioneer::with_alerts`] sets it.
+    /// Absent, `decide` still decides and simply does not notify.
+    notifier: Option<Arc<Notifier>>,
+    /// Network passphrase, for the stellar.expert link in an eligibility
+    /// alert. Empty until [`Auctioneer::with_alerts`].
+    network_passphrase: String,
+    /// Pool address to the display name from the pools file. The address
+    /// itself stays the notification's dedup key.
+    pool_names: BTreeMap<String, String>,
+    /// Eligibility alerts [`Notifier::notify`] answered [`Delivery::Dropped`]
+    /// for. Retried on a later tick, when a permit is free. The recheck
+    /// flag is not kept for this: clearing it is what stops `act` from
+    /// running again, and a dropped alert must not cause a second creation.
+    pending_alerts: Arc<Mutex<Vec<Notification>>>,
+}
+
+fn eligible_position(
+    health_factor: i128,
+    snapshot: &PoolSnapshot,
+    reserves: &BTreeMap<u32, Reserve>,
+    account: &str,
+) -> EligiblePosition {
+    let (collateral, debt) = describe_holdings(snapshot, reserves, account);
+    EligiblePosition {
+        health_factor,
+        oracle_decimals: snapshot.prices.decimals(),
+        collateral,
+        debt,
+    }
+}
+
+/// Collateral and debt for an eligibility alert. The underlying amount is
+/// read from the token balance and does not need a price. The oracle value
+/// is attached only when that asset is priced: collateral rounds down, debt
+/// rounds up. A missing price omits the parenthetical and keeps the amount.
+fn describe_holdings(
+    snapshot: &PoolSnapshot,
+    reserves: &BTreeMap<u32, Reserve>,
+    account: &str,
+) -> (Vec<Holding>, Vec<Holding>) {
+    let Some(positions) = snapshot.positions.get(account) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut collateral = holdings_of(snapshot, reserves, &positions.collateral, true);
+    let mut debt = holdings_of(snapshot, reserves, &positions.liabilities, false);
+    sort_holdings(&mut collateral);
+    sort_holdings(&mut debt);
+    (collateral, debt)
+}
+
+fn holdings_of(
+    snapshot: &PoolSnapshot,
+    reserves: &BTreeMap<u32, Reserve>,
+    tokens: &BTreeMap<u32, i128>,
+    collateral: bool,
+) -> Vec<Holding> {
+    let mut holdings = Vec::new();
+    for (index, balance) in tokens {
+        if *balance <= 0 {
+            continue;
+        }
+        let Some(reserve) = reserves.get(index) else {
+            continue;
+        };
+        let amount = if collateral {
+            reserve.to_asset_from_b_token(*balance)
+        } else {
+            reserve.to_asset_from_d_token(*balance)
+        };
+        let Ok(amount) = amount else {
+            continue;
+        };
+        let oracle_value = snapshot
+            .prices
+            .price(&reserve.asset)
+            .ok()
+            .and_then(|price| {
+                if collateral {
+                    mul_floor(price, amount, reserve.scalar)
+                } else {
+                    mul_ceil(price, amount, reserve.scalar)
+                }
+                .ok()
+            });
+        holdings.push(Holding {
+            asset: reserve.asset.clone(),
+            amount,
+            decimals: reserve.config.decimals,
+            oracle_value,
+        });
+    }
+    holdings
+}
+
+/// Largest oracle value first. An unpriced holding sorts after every
+/// priced one, and the asset address breaks a tie.
+fn sort_holdings(holdings: &mut [Holding]) {
+    holdings.sort_by(
+        |left, right| match (left.oracle_value, right.oracle_value) {
+            (Some(left_value), Some(right_value)) => right_value
+                .cmp(&left_value)
+                .then(left.asset.cmp(&right.asset)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => left.asset.cmp(&right.asset),
+        },
+    );
 }
 
 impl<'a> Auctioneer<'a> {
@@ -500,7 +613,58 @@ impl<'a> Auctioneer<'a> {
             store,
             config,
             submitter,
+            notifier: None,
+            network_passphrase: String::new(),
+            pool_names: BTreeMap::new(),
+            pending_alerts: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Sends eligibility alerts a previous tick could not hand to the
+    /// channel because every in-flight permit was taken. [`Delivery::Dropped`]
+    /// rolls the dedup entry back, so this is a new attempt, not a second
+    /// send of one that landed. Called once per tick, before any new
+    /// decision: a permit frees when the earlier send finishes, which is
+    /// between ticks, not inside the batch that filled them.
+    pub(crate) fn retry_dropped_alerts(&self) {
+        let Some(notifier) = &self.notifier else {
+            return;
+        };
+        let pending = {
+            let mut queued = self
+                .pending_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *queued)
+        };
+        let mut still_dropped = Vec::new();
+        for notification in pending {
+            if notifier.notify(notification.clone()) == Delivery::Dropped {
+                still_dropped.push(notification);
+            }
+        }
+        if !still_dropped.is_empty() {
+            self.pending_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(still_dropped);
+        }
+    }
+
+    /// Report positions at or below the liquidation threshold through the
+    /// run's existing [`Notifier`]. `decide` is otherwise unchanged: a
+    /// caller that never calls this gets no eligibility alerts.
+    #[must_use]
+    pub fn with_alerts(
+        mut self,
+        notifier: Arc<Notifier>,
+        network_passphrase: impl Into<String>,
+        pool_names: BTreeMap<String, String>,
+    ) -> Self {
+        self.notifier = Some(notifier);
+        self.network_passphrase = network_passphrase.into();
+        self.pool_names = pool_names;
+        self
     }
 
     /// Decides every one of `users`, against one snapshot read for the
@@ -559,6 +723,10 @@ impl<'a> Auctioneer<'a> {
 
         for i in pending {
             let user = &users[i];
+            // Independent of `decide_one`'s skip reasons: an open auction
+            // or a plan that does not close the excess is still a position
+            // at or below the threshold, and that is what the alert names.
+            self.observe_eligibility(pool, &user.account, &snapshot, &reserves, valued_at);
             match self
                 .decide_one(pool, &user.account, &snapshot, &reserves, valued_at)
                 .await
@@ -576,6 +744,108 @@ impl<'a> Auctioneer<'a> {
             }
         }
         Ok(decisions.into_iter().flatten().collect())
+    }
+
+    /// Notifies when `account` is at or below
+    /// [`AuctioneerConfig::liquidation_health_factor`], the same `>` test
+    /// `decide_one` uses for `SkipReason::Healthy`. A position with
+    /// liabilities and no positive collateral is bad debt and is reported
+    /// at a health factor of zero, without reading a price.
+    ///
+    /// Does nothing when [`Auctioneer::with_alerts`] was not called. A
+    /// failure here is logged and swallowed: an alert must not change the
+    /// decision or fail the batch.
+    fn observe_eligibility(
+        &self,
+        pool: &str,
+        account: &str,
+        snapshot: &PoolSnapshot,
+        reserves: &BTreeMap<u32, Reserve>,
+        valued_at: u64,
+    ) {
+        let Some(notifier) = &self.notifier else {
+            return;
+        };
+        let position = match self.eligibility(account, snapshot, reserves, valued_at) {
+            Ok(Some(position)) => position,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    pool,
+                    account,
+                    %error,
+                    "could not judge this borrower for an eligibility alert"
+                );
+                return;
+            }
+        };
+        tracing::info!(
+            pool,
+            account,
+            health_factor = position.health_factor,
+            "position eligible for liquidation"
+        );
+        let notification = Notification {
+            kind: NotificationKind::PositionEligible,
+            severity: Severity::High,
+            pool: pool.to_string(),
+            account: Some(account.to_string()),
+            message: position_eligible_message(
+                self.pool_names.get(pool).map(String::as_str),
+                account,
+                &position,
+                &self.network_passphrase,
+            ),
+        };
+        // A drop is not a delivery. The notifier logs it and rolls the
+        // dedup entry back; this keeps the notification for the next tick
+        // rather than treating the recheck flag as the retry, which would
+        // run `act` a second time.
+        if notifier.notify(notification.clone()) == Delivery::Dropped {
+            self.pending_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(notification);
+        }
+    }
+
+    /// `Some` when the position is eligible. `Ok(None)` when it is healthy
+    /// or holds no liabilities.
+    fn eligibility(
+        &self,
+        account: &str,
+        snapshot: &PoolSnapshot,
+        reserves: &BTreeMap<u32, Reserve>,
+        valued_at: u64,
+    ) -> Result<Option<EligiblePosition>, AuctioneerError> {
+        if let Some(positions) = snapshot.positions.get(account) {
+            if !positions.liabilities.is_empty()
+                && !positions.collateral.values().any(|b_tokens| *b_tokens > 0)
+            {
+                for index in positions.liabilities.keys() {
+                    if !reserves.contains_key(index) {
+                        return Err(MathError::MissingReserve(*index).into());
+                    }
+                }
+                return Ok(Some(eligible_position(0, snapshot, reserves, account)));
+            }
+        }
+        let Some(data) = snapshot.position_data(account, valued_at)? else {
+            return Ok(None);
+        };
+        if data.liability_base > 0 && data.collateral_raw == 0 {
+            return Ok(Some(eligible_position(0, snapshot, reserves, account)));
+        }
+        let Some(health) = data.health_factor()? else {
+            return Ok(None);
+        };
+        let normalized = mul_floor(health, SCALAR_7, data.scalar)?;
+        if normalized > self.config.liquidation_health_factor {
+            return Ok(None);
+        }
+        Ok(Some(eligible_position(
+            normalized, snapshot, reserves, account,
+        )))
     }
 
     /// Whether `account` needs no decision at all: the pool contract's own
@@ -1639,6 +1909,257 @@ mod tests {
             .expect("golden entry")
             .1;
         assert!(golden > 9_980_000);
+        Ok(())
+    }
+
+    /// Health factor at or below `LIQ_HF_THRESHOLD` alerts, one notification
+    /// per account, through the existing notifier. A second pass inside the
+    /// cooldown is deduplicated. Above the threshold alerts nobody.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_eligible_position_is_alerted_once_per_account(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use crate::config::NetworkName;
+        use crate::harness::RecordingChannel;
+        use std::time::Duration;
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let users = [tracked_user(USER_ONE), tracked_user(USER_TWO)];
+        let names = BTreeMap::from([(POOL.to_string(), "Fixture".to_string())]);
+
+        let healthy_log = Arc::new(RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&healthy_log)),
+            Duration::from_hours(24),
+        ));
+        harness::script_snapshot(&rpc, &[USER_ONE, USER_TWO]);
+        let auctioneer = Auctioneer::new(&client, &store, config(BTreeSet::new()), None)
+            .with_alerts(
+                Arc::clone(&notifier),
+                NetworkName::Mainnet.passphrase(),
+                names.clone(),
+            );
+        let decisions = auctioneer.decide(POOL, &users, tick).await.expect("decide");
+        assert!(
+            decisions
+                .iter()
+                .all(|(_, decision)| *decision == Decision::Skip(SkipReason::Healthy)),
+            "{decisions:?}"
+        );
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert!(
+            healthy_log.sent().is_empty(),
+            "both fixture borrowers sit above 0.998"
+        );
+
+        let user_one = GOLDEN_HEALTH
+            .iter()
+            .find(|(account, _)| *account == USER_ONE)
+            .expect("golden")
+            .1;
+        let mut at_user_one = config(BTreeSet::new());
+        at_user_one.liquidation_health_factor = user_one;
+        let equal_log = Arc::new(RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&equal_log)),
+            Duration::from_hours(24),
+        ));
+        harness::script_snapshot(&rpc, &[USER_ONE, USER_TWO]);
+        let auctioneer = Auctioneer::new(&client, &store, at_user_one, None).with_alerts(
+            Arc::clone(&notifier),
+            NetworkName::Mainnet.passphrase(),
+            names.clone(),
+        );
+        auctioneer.decide(POOL, &users, tick).await.expect("decide");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = equal_log.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].kind, NotificationKind::PositionEligible);
+        assert_eq!(sent[0].severity, Severity::High);
+        assert_eq!(sent[0].account.as_deref(), Some(USER_ONE));
+        assert!(
+            sent[0].message.contains("health factor: 1.0070767"),
+            "{}",
+            sent[0].message
+        );
+        assert!(
+            sent[0].message.contains("market: Fixture"),
+            "{}",
+            sent[0].message
+        );
+        assert!(
+            sent[0].message.contains(&format!(
+                "https://stellar.expert/explorer/public/account/{USER_ONE}"
+            )),
+            "{}",
+            sent[0].message
+        );
+        assert!(
+            sent[0].message.contains("collateral:\n  C"),
+            "collateral should name an asset: {}",
+            sent[0].message
+        );
+        assert!(
+            sent[0].message.contains("debt:\n  C"),
+            "debt should name an asset: {}",
+            sent[0].message
+        );
+
+        harness::script_snapshot(&rpc, &[USER_ONE, USER_TWO]);
+        auctioneer
+            .decide(POOL, &users, tick)
+            .await
+            .expect("decide again");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(
+            equal_log.sent().len(),
+            1,
+            "the existing cooldown suppresses the same position"
+        );
+
+        let both_log = Arc::new(RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&both_log)),
+            Duration::from_hours(24),
+        ));
+        let mut above_both = config(BTreeSet::new());
+        above_both.liquidation_health_factor = 11_000_000;
+        harness::script_snapshot(&rpc, &[USER_ONE, USER_TWO]);
+        let auctioneer = Auctioneer::new(&client, &store, above_both, None).with_alerts(
+            Arc::clone(&notifier),
+            NetworkName::Mainnet.passphrase(),
+            names,
+        );
+        auctioneer
+            .decide(POOL, &users, tick)
+            .await
+            .expect("decide both");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = both_log.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let accounts: BTreeSet<_> = sent
+            .iter()
+            .filter_map(|note| note.account.clone())
+            .collect();
+        assert_eq!(
+            accounts,
+            BTreeSet::from([USER_ONE.to_string(), USER_TWO.to_string()])
+        );
+        Ok(())
+    }
+
+    /// A batch that fills every in-flight permit does not lose the alerts
+    /// that were dropped: the next tick's retry hands them to the channel
+    /// once a permit is free, without deciding the borrower again.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_dropped_eligibility_alert_is_retried_on_the_next_tick(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::notifier::{NotificationChannel, NotifyError, NOTIFY_IN_FLIGHT};
+
+        struct Hold {
+            sent: Mutex<Vec<Notification>>,
+            release: Arc<tokio::sync::Notify>,
+            released: AtomicBool,
+        }
+
+        impl NotificationChannel for Arc<Hold> {
+            fn name(&self) -> &'static str {
+                "hold"
+            }
+
+            fn send<'a>(
+                &'a self,
+                notification: &'a Notification,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+                Box::pin(async move {
+                    loop {
+                        let notified = self.release.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.released.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    self.sent
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(notification.clone());
+                    Ok(())
+                })
+            }
+        }
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let hold = Arc::new(Hold {
+            sent: Mutex::new(Vec::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            released: AtomicBool::new(false),
+        });
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&hold)),
+            std::time::Duration::from_hours(24),
+        ));
+        for index in 0..NOTIFY_IN_FLIGHT {
+            assert_eq!(
+                notifier.notify(Notification {
+                    kind: NotificationKind::RpcFailing,
+                    severity: Severity::High,
+                    pool: format!("hold-{index}"),
+                    account: None,
+                    message: "hold".to_string(),
+                }),
+                Delivery::Queued
+            );
+        }
+        let mut threshold = config(BTreeSet::new());
+        threshold.liquidation_health_factor = 11_000_000;
+        harness::script_snapshot(&rpc, &[USER_ONE]);
+        let auctioneer = Auctioneer::new(&client, &store, threshold, None).with_alerts(
+            Arc::clone(&notifier),
+            crate::config::NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        auctioneer
+            .decide(POOL, &[tracked_user(USER_ONE)], tick)
+            .await
+            .expect("decide");
+        assert!(
+            hold.sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .all(|note| note.kind != NotificationKind::PositionEligible),
+            "the eligible alert found no free permit, so it was not sent"
+        );
+
+        hold.released.store(true, Ordering::SeqCst);
+        hold.release.notify_waiters();
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        auctioneer.retry_dropped_alerts();
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        let sent = hold
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let alerts: Vec<_> = sent
+            .iter()
+            .filter(|note| note.kind == NotificationKind::PositionEligible)
+            .collect();
+        assert_eq!(alerts.len(), 1, "{sent:?}");
+        assert_eq!(alerts[0].account.as_deref(), Some(USER_ONE));
         Ok(())
     }
 

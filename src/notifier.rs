@@ -6,8 +6,11 @@
 //! trait with Templar's shell: deduplication by `(pool, account, kind)` with
 //! a cooldown, a bounded in-flight semaphore, and `drain()` on every exit
 //! path." This module is the trait, the dedup, the semaphore, `drain()` and
-//! a log-only channel; [`NotificationKind`] already lists every kind that
-//! section names, so the Telegram channel needs no new variant.
+//! a log-only channel. [`NotificationKind`] lists every kind that section
+//! names, plus [`NotificationKind::PositionEligible`]: a borrower at or
+//! below the liquidation threshold. That kind uses this module's existing
+//! `notify`, dedup and [`crate::notifier::telegram::format_text`]; it does
+//! not add a channel.
 //!
 //! Spec §8: "Notifier and metrics failures never affect trading" —
 //! [`Notifier::notify`] therefore returns no `Result`, **and does not
@@ -44,6 +47,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 
+use crate::config::NetworkName;
 use crate::metrics::{DeliveryLabel, Metrics};
 
 /// The Telegram [`NotificationChannel`]: `sendMessage` for delivery, `getMe`
@@ -104,6 +108,12 @@ pub enum NotificationKind {
     /// following the pool meanwhile. `account` carries the asset, so a
     /// second asset in the same pool is not deduplicated by the first.
     ReserveUnpriced,
+    /// A borrower's health factor is at or below `LIQ_HF_THRESHOLD`.
+    /// `account` is the borrower, so the existing `(pool, account, kind)`
+    /// cooldown is one alert per position. Raised from the auctioneer's
+    /// decision and from the alert-only watch, both through
+    /// [`Notifier::notify`].
+    PositionEligible,
 }
 
 impl NotificationKind {
@@ -124,8 +134,138 @@ impl NotificationKind {
             Self::UnfundedFill => "unfunded_fill",
             Self::StockWasmDetected => "stock_wasm_detected",
             Self::ReserveUnpriced => "reserve_unpriced",
+            Self::PositionEligible => "position_eligible",
         }
     }
+}
+
+/// One side of a position in an eligibility alert: the underlying amount
+/// in the asset's own decimals, and its value in the pool oracle's units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Holding {
+    /// The reserve's asset address.
+    pub asset: String,
+    /// Underlying amount, in the asset's own decimals.
+    pub amount: i128,
+    /// Decimals of `amount`.
+    pub decimals: u32,
+    /// `price × amount`, in the oracle's decimals, when that asset has a
+    /// price. Collateral rounds down and debt rounds up. `None` leaves the
+    /// amount in the message and omits the oracle parenthetical — a missing
+    /// price must not drop the holding.
+    pub oracle_value: Option<i128>,
+}
+
+/// What a [`NotificationKind::PositionEligible`] message describes. The
+/// pool address and the account travel on the [`Notification`] itself —
+/// they are the dedup key — and [`crate::notifier::telegram::format_text`]
+/// already prints them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EligiblePosition {
+    /// Health factor in 7 decimals. Zero when the position is bad debt
+    /// the contract would default without a priced health factor.
+    pub health_factor: i128,
+    /// Decimals of every [`Holding::oracle_value`].
+    pub oracle_decimals: u32,
+    /// Collateral, largest effective value first when the caller sorted it.
+    pub collateral: Vec<Holding>,
+    /// Debt, largest effective value first when the caller sorted it.
+    pub debt: Vec<Holding>,
+}
+
+/// The body of a position-eligible alert. `market` is the pool's display
+/// name when the pools file set one; the contract address is printed by
+/// [`crate::notifier::telegram::format_text`] and stays the dedup key.
+/// Oracle values are labelled `oracle` rather than a currency: the pool's
+/// oracle names its own unit, and this crate does not assume it is USD.
+#[must_use]
+pub(crate) fn position_eligible_message(
+    market: Option<&str>,
+    account: &str,
+    position: &EligiblePosition,
+    passphrase: &str,
+) -> String {
+    let mut text = String::new();
+    if let Some(market) = market {
+        text.push_str("market: ");
+        text.push_str(market);
+        text.push('\n');
+    }
+    text.push_str("health factor: ");
+    text.push_str(&render_scaled(position.health_factor, 7));
+    text.push('\n');
+    push_holdings(
+        &mut text,
+        "collateral",
+        &position.collateral,
+        position.oracle_decimals,
+    );
+    push_holdings(&mut text, "debt", &position.debt, position.oracle_decimals);
+    if let Some(link) = expert_account_link(passphrase, account) {
+        text.push_str(&link);
+        text.push('\n');
+    }
+    text
+}
+
+fn push_holdings(text: &mut String, label: &str, holdings: &[Holding], oracle_decimals: u32) {
+    text.push_str(label);
+    text.push_str(":\n");
+    if holdings.is_empty() {
+        text.push_str("  none\n");
+        return;
+    }
+    for holding in holdings {
+        text.push_str("  ");
+        text.push_str(&holding.asset);
+        text.push(' ');
+        text.push_str(&render_scaled(holding.amount, holding.decimals));
+        if let Some(value) = holding.oracle_value {
+            text.push_str(" (oracle ");
+            text.push_str(&render_scaled(value, oracle_decimals));
+            text.push(')');
+        }
+        text.push('\n');
+    }
+}
+
+/// A stellar.expert account link for the two public networks. Any other
+/// passphrase — the sandbox's standalone network included — gets none:
+/// a public explorer has no page for that account.
+fn expert_account_link(passphrase: &str, account: &str) -> Option<String> {
+    let network = if passphrase == NetworkName::Mainnet.passphrase() {
+        "public"
+    } else if passphrase == NetworkName::Testnet.passphrase() {
+        "testnet"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "https://stellar.expert/explorer/{network}/account/{account}"
+    ))
+}
+
+/// `value` at `decimals`, trailing zeros trimmed. A scale that does not
+/// fit in `i128` is left as the raw integer rather than panicking.
+fn render_scaled(value: i128, decimals: u32) -> String {
+    let Some(scale) = 10_i128.checked_pow(decimals) else {
+        return value.to_string();
+    };
+    if scale == 0 {
+        return value.to_string();
+    }
+    let negative = value < 0;
+    let value = value.unsigned_abs();
+    let scale = u128::try_from(scale).unwrap_or(1);
+    let whole = value / scale;
+    let fraction = value % scale;
+    let sign = if negative { "-" } else { "" };
+    if fraction == 0 {
+        return format!("{sign}{whole}");
+    }
+    let digits = format!("{fraction:0width$}", width = decimals as usize);
+    let trimmed = digits.trim_end_matches('0');
+    format!("{sign}{whole}.{trimmed}")
 }
 
 /// One notification to deliver, and the key [`Notifier`] deduplicates it
@@ -807,5 +947,131 @@ mod tests {
             NotificationKind::UnwindLeftovers.as_str(),
             "unwind_leftovers"
         );
+        assert_eq!(
+            NotificationKind::PositionEligible.as_str(),
+            "position_eligible"
+        );
+    }
+
+    fn sample_position() -> EligiblePosition {
+        EligiblePosition {
+            health_factor: 9_980_000,
+            oracle_decimals: 7,
+            collateral: vec![Holding {
+                asset: "CXLM".to_string(),
+                amount: 1_500_000_000,
+                decimals: 7,
+                oracle_value: Some(15_000_000_000),
+            }],
+            debt: vec![Holding {
+                asset: "CUSDC".to_string(),
+                amount: 1_200_000_000,
+                decimals: 7,
+                oracle_value: Some(12_000_000_000),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_position_eligible_message_names_the_position_and_links_public_networks() {
+        let position = sample_position();
+        let account = "GACCOUNT";
+        let mainnet = position_eligible_message(
+            Some("USPC/USDC"),
+            account,
+            &position,
+            NetworkName::Mainnet.passphrase(),
+        );
+        assert!(mainnet.contains("market: USPC/USDC"), "{mainnet}");
+        assert!(mainnet.contains("health factor: 0.998"), "{mainnet}");
+        assert!(
+            mainnet.contains("collateral:\n  CXLM 150 (oracle 1500)"),
+            "{mainnet}"
+        );
+        assert!(
+            mainnet.contains("debt:\n  CUSDC 120 (oracle 1200)"),
+            "{mainnet}"
+        );
+        assert!(
+            mainnet.contains(&format!(
+                "https://stellar.expert/explorer/public/account/{account}"
+            )),
+            "{mainnet}"
+        );
+
+        let unnamed =
+            position_eligible_message(None, account, &position, NetworkName::Testnet.passphrase());
+        assert!(!unnamed.contains("market:"), "{unnamed}");
+        assert!(
+            unnamed.contains("https://stellar.expert/explorer/testnet/account/"),
+            "{unnamed}"
+        );
+
+        let sandbox = position_eligible_message(
+            None,
+            account,
+            &position,
+            "Standalone Network ; February 2017",
+        );
+        assert!(
+            !sandbox.contains("stellar.expert"),
+            "a standalone network has no public explorer page: {sandbox}"
+        );
+
+        let notification = Notification {
+            kind: NotificationKind::PositionEligible,
+            severity: Severity::High,
+            pool: "CPOOL".to_string(),
+            account: Some(account.to_string()),
+            message: mainnet,
+        };
+        let text = telegram::format_text(&notification);
+        assert!(text.starts_with("[HIGH] position_eligible\n"), "{text}");
+        assert!(text.contains("pool: CPOOL\n"), "{text}");
+        assert!(text.contains(&format!("account: {account}\n")), "{text}");
+        assert!(text.contains("health factor: 0.998"), "{text}");
+
+        let unpriced = EligiblePosition {
+            health_factor: 0,
+            oracle_decimals: 7,
+            collateral: Vec::new(),
+            debt: vec![Holding {
+                asset: "CUSDC".to_string(),
+                amount: 5_000_000,
+                decimals: 7,
+                oracle_value: None,
+            }],
+        };
+        let bare = position_eligible_message(None, account, &unpriced, "standalone network");
+        assert!(bare.contains("collateral:\n  none\n"), "{bare}");
+        assert!(bare.contains("debt:\n  CUSDC 0.5\n"), "{bare}");
+        assert!(
+            !bare.contains("oracle"),
+            "a missing price keeps the amount and drops the value: {bare}"
+        );
+    }
+
+    /// Two positions found in one pass are two notifications: this notifier
+    /// sends one message per call and dedupes by `(pool, account, kind)`.
+    /// A repeat inside the cooldown is the existing dedup, not a second one.
+    #[tokio::test]
+    async fn position_eligible_alerts_dedupe_per_account() {
+        let recording = Arc::new(RecordingChannel::new(false));
+        let notifier = Notifier::new(Box::new(Arc::clone(&recording)), Duration::from_hours(24));
+        let note = |account: &str| Notification {
+            kind: NotificationKind::PositionEligible,
+            severity: Severity::High,
+            pool: "CPOOL".to_string(),
+            account: Some(account.to_string()),
+            message: account.to_string(),
+        };
+        assert_eq!(notifier.notify(note("a")), Delivery::Queued);
+        assert_eq!(notifier.notify(note("b")), Delivery::Queued);
+        assert_eq!(notifier.notify(note("a")), Delivery::Deduplicated);
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = recording.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].account.as_deref(), Some("a"));
+        assert_eq!(sent[1].account.as_deref(), Some("b"));
     }
 }

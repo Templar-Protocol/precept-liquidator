@@ -4,10 +4,11 @@
 # contents inline as POOLS_TOML for an environment with no volume to mount
 # (see .env.example) — never both.
 #
-# This example follows one real Precept mainnet market, XLM/USDC, with XLM
+# This example follows two real Precept mainnet markets. XLM/USDC keeps XLM
 # as the primary asset: the collateral the bot accumulates from fills and
-# keeps a floor of. Precept's deployed markets and their addresses are
-# recorded in Templar-Protocol/precept's registry/mainnet.jsonl.
+# keeps a floor of. USPC/USDC is the second. Precept's deployed markets and
+# their addresses are recorded in Templar-Protocol/precept's
+# registry/mainnet.jsonl.
 
 [[pools]]
 # The pool contract: Precept - XLM/USDC.
@@ -94,5 +95,43 @@ supported_lot = ["*"]
 #
 # [[pools.profits]]
 # profit_bps = 500
+# supported_bid = ["CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"] # USDC
+# supported_lot = ["*"]
+
+[[pools]]
+# Precept - USPC/USDC. USPC is the collateral, the way XLM is on the market
+# above, and USDC is the borrow asset. `check-config` confirms USPC is a
+# reserve with a positive collateral factor. min_primary_collateral is 0
+# because an alert-only bot holds no position here; a bot that fills this
+# market should set it to the reserve's own min_position.
+name = "USPC/USDC"
+address = "CAQUAPB65UWMBBXGLANN7PCJ5XI6W2RKNMP6EAD3BIWD2RYEU6G755NZ"
+primary_asset = "CCIMELDVXPSNVYLMZB3YA7X52IIETA63PLHBVQJGQW3WSGEKHUC3EAPC" # USPC
+min_primary_collateral = "0"
+min_health_factor = 1.5
+default_profit_bps = 1000
+force_fill = false
+fill_objective = "free-fill"
+supported_bid = ["CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"] # USDC
+supported_lot = ["*"]
+# A pool the public market list does not include can name its own seed
+# file here. Same [accounts] shape as seed.example.toml, keyed by pool
+# address. Uncomment and point it at a real file; a missing path is a
+# startup error.
+# seed_file = "uspc-seed.toml"
+
+# earnUSDC/USDC. The pool address is not pinned in this example yet.
+# Copy the [[pools]] table above once it is, and set name, address,
+# primary_asset and supported_bid. Until then this market is not followed.
+#
+# [[pools]]
+# name = "earnUSDC/USDC"
+# address = "C..."
+# primary_asset = "C..."
+# min_primary_collateral = "0"
+# min_health_factor = 1.5
+# default_profit_bps = 1000
+# force_fill = false
+# fill_objective = "free-fill"
 # supported_bid = ["CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"] # USDC
 # supported_lot = ["*"]

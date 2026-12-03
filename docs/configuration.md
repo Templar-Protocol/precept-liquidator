@@ -36,6 +36,7 @@ also works as a bare command-line switch: `--dry-run` alone means `true`.
 | Variable | Default | Constraint |
 |---|---|---|
 | `DRY_RUN` | `true` | Only `true` or `false` (exact match) parses. `false` requires `FILLER_SECRET_KEY` to be set. |
+| `ALERT_ONLY` | `false` | Only `true` or `false`. `true` requires `DRY_RUN=true` and refuses `FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY`. The auctioneer, filler, unwind and submission queues are not started. A borrower at or below `LIQ_HF_THRESHOLD` raises `position_eligible` through the existing notifier, in this mode and in a normal run. |
 | `FILLER_SECRET_KEY` | unset | Secret, read from the environment only — never a `clap` argument, so it never appears in argv. Parsed at startup whether or not it signs anything. |
 | `AUCTIONEER_SECRET_KEY` | unset | Secret, same as above. Unset, the auctioneer signs with `FILLER_SECRET_KEY` instead, through the one submission queue that key needs. |
 | `STARTUP_DELAY_LEDGERS` | `0` | Ledgers the chain must advance past the first tick a task sees before that task submits anything. The auctioneer and the filler each count their own. |
@@ -145,6 +146,7 @@ Every table below rejects a key it does not recognize.
 | Key | Type | Default | Constraint |
 |---|---|---|---|
 | `address` | string | required | The pool contract address. |
+| `name` | string | omitted | Display name for a `position_eligible` alert (`USPC/USDC`). The pool address stays the notification's dedup key. A blank name is the same as omitting it. |
 | `primary_asset` | string | required | The asset the bot keeps as collateral in this pool. |
 | `min_primary_collateral` | decimal string | required | Primary-asset collateral to keep supplied to this pool — the filler's position in the pool, not its wallet balance — in the asset's own decimals. The unwind pass withdraws the primary down to it and never supplies to reach it. On a Precept pool, zero or at least the primary reserve's `min_position`; anything strictly between is a startup error. Parsed as an integer amount (`min_primary_collateral: '<text>' is not an integer amount` on failure) and refused negative (`min_primary_collateral must not be negative`). |
 | `min_health_factor` | decimal (7 places) | required | The health factor the filler keeps its own position above after a fill. Must be strictly above `1.00001` (the contract's own post-submit minimum) — at or under it, every failure names the pool: `min_health_factor is at or under the contract's own post-submit minimum (1.00001), so the filler would plan fills the contract refuses as InvalidHf`. |
@@ -154,6 +156,7 @@ Every table below rejects a key it does not recognize.
 | `supported_bid` | list of strings | required | Bid assets the bot will pay, or `["*"]` for any reserve. |
 | `supported_lot` | list of strings | required | Lot assets the bot will take, or `["*"]` for any reserve. |
 | `profits` | list of `[[pools.profits]]` tables | `[]` | Ordered profit rules; the first whose lists cover a candidate auction wins over `default_profit_bps`. |
+| `seed_file` | path | omitted | Optional seed file for this pool, same `[accounts]` shape as `SEED_FILE`, for a market the analytics API does not list. Loaded in addition to `SEED_FILE`; a path already loaded that way is not loaded twice. A missing or malformed file is a startup error. |
 
 **`[[pools.profits]]` fields** (all required): `profit_bps` (integer),
 `supported_bid` (list of strings, or `["*"]`), `supported_lot` (list of
@@ -202,7 +205,8 @@ address to a list of account addresses to seed for that pool
 top-level key. Every account it lists is re-read and re-valued from chain
 before the bot trusts it, so a stale or wrong entry in the file costs one
 extra chain read and nothing more — it can never cause an incorrect
-submission.
+submission. A pool's own `seed_file` (see §4) is a second file of the
+same shape, loaded beside this one.
 
 ## 6. Auctioneer
 
