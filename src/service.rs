@@ -16,7 +16,12 @@
 //! [`Service::run`] spawns one [`LedgerPoller`] per pool, one tracker task
 //! consuming their shared channel, one auctioneer task, one filler task,
 //! one watchdog task, one HTTP server when a port is set, and — only when
-//! armed — one submission-queue worker per distinct signing key. The
+//! armed — one submission-queue worker per distinct signing key.
+//! `ALERT_ONLY` starts none of the auctioneer, the filler or a queue:
+//! `spawn_eligibility_watch` follows the same scans and calls
+//! [`Auctioneer::decide`], which is what raises
+//! [`crate::notifier::NotificationKind::PositionEligible`], and it never
+//! calls [`Auctioneer::act`]. The
 //! queues are the subject of `spawn_queues`: one worker per key and never
 //! two, because a Soroban transaction is built against its source
 //! account's sequence number at prepare time. The watchdog is
@@ -127,7 +132,8 @@ use crate::chain::rpc::RpcClient;
 use crate::chain::xdr::{PoolEvent, PoolStatus};
 use crate::chain::{ChainError, Network, Signer, Submitter, TxConfig, TxOutcome};
 use crate::config::{
-    HttpConfig, PoolConfig, SeedConfig, ServiceConfig, Signers, SigningKeys, TelegramConfig,
+    refuse_alert_only, HttpConfig, PoolConfig, SeedConfig, ServiceConfig, Signers, SigningKeys,
+    TelegramConfig,
 };
 use crate::executor::Executor;
 use crate::filler::{Filler, FillerConfig, FillerState};
@@ -180,29 +186,40 @@ impl Instruments {
 }
 
 /// What [`Service::check_config`] prints for one pool: how many reserves it
-/// has and which backstop it reports, once `validate` has confirmed every
-/// pool agrees on the backstop and can price and collateralise its primary
-/// asset.
+/// has and which backstop it reports, once `validate_pools` has confirmed
+/// the pool can price and collateralise its primary asset (and, outside
+/// alert-only mode, that every configured pool agrees on one backstop).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolValidation {
     /// The pool contract.
     pub pool: String,
     /// How many reserves the pool lists.
     pub reserves: usize,
-    /// The backstop contract every pool must agree on.
+    /// The backstop contract this pool reports (must match across pools
+    /// when `require_shared_backstop` is set, i.e. outside alert-only mode).
     pub backstop: String,
 }
 
 /// Checks the things a bot with no signer can check: that every pool
-/// answers, that they share one backstop (a filler's position is shared
-/// across every pool it follows, so it cannot serve two), and that the
-/// assets each pool config names are reserves it can actually use. A pool
+/// answers, that they share one backstop when `require_shared_backstop` is
+/// set (a filler's position is shared across every pool it follows, so a
+/// trading bot cannot serve two, while alert-only runs no filler), and that
+/// the assets each pool config names are reserves it can actually use. A pool
 /// that is neither active nor admin-active, or an asset the oracle does not
 /// price, is a warning: neither stops the bot from following the pool, only
 /// from acting on it.
+#[cfg(test)]
 async fn validate(
     rpc: &RpcClient,
     pools: &[PoolConfig],
+) -> Result<(Vec<PoolValidation>, Vec<String>), LiquidatorError> {
+    validate_pools(rpc, pools, true).await
+}
+
+async fn validate_pools(
+    rpc: &RpcClient,
+    pools: &[PoolConfig],
+    require_shared_backstop: bool,
 ) -> Result<(Vec<PoolValidation>, Vec<String>), LiquidatorError> {
     let mut validations = Vec::with_capacity(pools.len());
     let mut warnings = Vec::new();
@@ -212,17 +229,19 @@ async fn validate(
         let snapshot = PoolReader::new(rpc, &pool.address).snapshot(&[]).await?;
         let backstop = snapshot.instance.backstop.clone();
 
-        match &shared_backstop {
-            None => shared_backstop = Some((pool.address.clone(), backstop.clone())),
-            Some((first_pool, first_backstop)) if *first_backstop != backstop => {
-                return Err(LiquidatorError::Config(format!(
-                    "pool {first_pool} reports backstop {first_backstop}, but pool {} reports \
-                     backstop {backstop}: a filler's position is shared across every pool it \
-                     follows, so they cannot use two backstops",
-                    pool.address
-                )));
+        if require_shared_backstop {
+            match &shared_backstop {
+                None => shared_backstop = Some((pool.address.clone(), backstop.clone())),
+                Some((first_pool, first_backstop)) if *first_backstop != backstop => {
+                    return Err(LiquidatorError::Config(format!(
+                        "pool {first_pool} reports backstop {first_backstop}, but pool {} reports \
+                         backstop {backstop}: a filler's position is shared across every pool it \
+                         follows, so they cannot use two backstops",
+                        pool.address
+                    )));
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
 
         validate_primary_asset(
@@ -372,6 +391,9 @@ async fn validate_filler(
     config: &ServiceConfig,
     signing: &SigningContext,
 ) -> Result<Vec<String>, LiquidatorError> {
+    if config.alert_only {
+        return Ok(Vec::new());
+    }
     let mut warnings = Vec::new();
     let Some(signer) = signing.signers.filler.as_ref() else {
         warnings.push(
@@ -521,17 +543,29 @@ fn log_validation(config: &ServiceConfig, validations: &[PoolValidation], warnin
 /// later is [`Tracker::seed`]'s concern, not this one: that failure is a
 /// coverage loss the tracker already treats as a warning, never a startup
 /// failure.
-fn build_seed_sources(seed: &SeedConfig) -> Result<Vec<SeedSource>, LiquidatorError> {
+fn build_seed_sources(
+    seed: &SeedConfig,
+    pools: &[PoolConfig],
+) -> Result<Vec<SeedSource>, LiquidatorError> {
     let mut sources = Vec::new();
     if let Some(url) = &seed.url {
         let analytics = AnalyticsSeed::new(url, seed.health_factor_max)
             .map_err(|error| LiquidatorError::Config(format!("seed url: {error}")))?;
         sources.push(SeedSource::Analytics(analytics));
     }
+    let mut loaded_files = BTreeSet::new();
     if let Some(path) = &seed.file {
-        let file = FileSeed::load(path)
-            .map_err(|error| LiquidatorError::Config(format!("seed file: {error}")))?;
-        sources.push(SeedSource::File(file));
+        loaded_files.insert(path.clone());
+        sources.push(load_seed_file(path)?);
+    }
+    for pool in pools {
+        let Some(path) = &pool.seed_file else {
+            continue;
+        };
+        if !loaded_files.insert(path.clone()) {
+            continue;
+        }
+        sources.push(load_seed_file(path)?);
     }
     if sources.is_empty() {
         tracing::warn!(
@@ -541,6 +575,17 @@ fn build_seed_sources(seed: &SeedConfig) -> Result<Vec<SeedSource>, LiquidatorEr
         );
     }
     Ok(sources)
+}
+
+/// One seed file, in `SEED_FILE`'s `[accounts]` shape. A missing or
+/// malformed file is a startup error: alert-only and a normal run both
+/// need the borrowers the file names, and a path that does not load would
+/// otherwise look like a pool with nobody in it.
+fn load_seed_file(path: &std::path::Path) -> Result<SeedSource, LiquidatorError> {
+    let file = FileSeed::load(path).map_err(|error| {
+        LiquidatorError::Config(format!("seed file {}: {error}", path.display()))
+    })?;
+    Ok(SeedSource::File(file))
 }
 
 /// Seeds every pool whose tracked-user count is zero or whose events cursor
@@ -1522,13 +1567,13 @@ async fn full_scan_and_flag(
 /// no arm of it moves, clears or keeps a flag differently for having been
 /// instrumented.
 #[allow(clippy::too_many_arguments)]
-async fn recheck_batch(
+async fn recheck_batch_with(
     auctioneer: &Auctioneer<'_>,
     store: &Store,
     pool: &str,
     batch: &[TrackedUser],
     tick: LedgerTick,
-    submit: Option<&SubmissionQueue>,
+    action: RecheckAction<'_>,
     shutdown: &watch::Receiver<bool>,
     instruments: &Instruments,
 ) -> Result<(), LiquidatorError> {
@@ -1554,6 +1599,7 @@ async fn recheck_batch(
             return Ok(());
         }
     };
+    let overflowed_alerts = auctioneer.take_overflowed_alerts();
     // The borrowers `decide` skipped: it logs each one's own failure and
     // leaves it out of the result. Moved forward before anything is acted
     // on, so the shutdown check below cannot leave them holding the
@@ -1581,71 +1627,142 @@ async fn recheck_batch(
         if *shutdown.borrow() {
             return Ok(());
         }
-        let acted = auctioneer
-            .act(pool, &account, &decision, tick, submit)
-            .await;
-        note_act(instruments, pool, &account, &acted);
-        match acted {
-            // A refusal is not a skip, and neither is a submission the chain
-            // failed, expired or lost: something was owed and was not done,
-            // so the flag moves forward instead of being cleared — exactly
-            // what an undecidable borrower's does, and bounded the same way.
-            // Clearing it would drop a borrower this bot believes is
-            // liquidatable out of the recheck queue until an event, a price
-            // move or the full scan's ~1200-ledger period named it again.
-            // `ActOutcome::settled` is where that rule lives.
-            Ok(outcome) if !outcome.settled() => {
-                let retry_at = move_flag_forward(
+        match action {
+            RecheckAction::Act(submit) => {
+                act_and_update_flag(
+                    auctioneer,
                     store,
                     pool,
                     &account,
+                    &decision,
                     flagged_at.get(account.as_str()).copied(),
                     tick,
+                    submit,
+                    instruments,
                 )
                 .await?;
-                tracing::debug!(
-                    pool,
-                    account,
-                    retry_at,
-                    "this borrower was owed an action that was not made; re-flagged to be \
-                     retried at this ledger"
-                );
             }
-            Ok(_settled) => {
-                if let Some(&flagged_at) = flagged_at.get(account.as_str()) {
-                    match store.clear_recheck(pool, &account, flagged_at).await {
-                        Ok(true) => {}
-                        Ok(false) => tracing::debug!(
-                            pool,
-                            account,
-                            "the flag was raised again while this was deciding; leaving it \
-                             for the next pass"
-                        ),
-                        Err(error) => return Err(LiquidatorError::Store(error)),
-                    }
+            RecheckAction::AlertOnly => {
+                let flag = flagged_at.get(account.as_str()).copied();
+                if overflowed_alerts.contains(&account) {
+                    move_flag_forward(store, pool, &account, flag, tick).await?;
+                } else {
+                    clear_recheck_if_flagged(store, pool, &account, flag).await?;
                 }
-            }
-            Err(AuctioneerError::Store(error)) => return Err(LiquidatorError::Store(error)),
-            Err(error) => {
-                let retry_at = move_flag_forward(
-                    store,
-                    pool,
-                    &account,
-                    flagged_at.get(account.as_str()).copied(),
-                    tick,
-                )
-                .await?;
-                tracing::warn!(
-                    pool,
-                    account,
-                    %error,
-                    retry_at,
-                    "acting on this borrower failed; re-flagged to be retried at this ledger"
-                );
             }
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn act_and_update_flag(
+    auctioneer: &Auctioneer<'_>,
+    store: &Store,
+    pool: &str,
+    account: &str,
+    decision: &crate::auctioneer::Decision,
+    flagged_at: Option<u32>,
+    tick: LedgerTick,
+    submit: Option<&SubmissionQueue>,
+    instruments: &Instruments,
+) -> Result<(), LiquidatorError> {
+    let acted = auctioneer.act(pool, account, decision, tick, submit).await;
+    note_act(instruments, pool, account, &acted);
+    match acted {
+        // A refusal is not a skip, and neither is a submission the chain
+        // failed, expired or lost: something was owed and was not done,
+        // so the flag moves forward instead of being cleared — exactly
+        // what an undecidable borrower's does, and bounded the same way.
+        // Clearing it would drop a borrower this bot believes is
+        // liquidatable out of the recheck queue until an event, a price
+        // move or the full scan's ~1200-ledger period named it again.
+        // `ActOutcome::settled` is where that rule lives.
+        Ok(outcome) if !outcome.settled() => {
+            let retry_at = move_flag_forward(store, pool, account, flagged_at, tick).await?;
+            tracing::debug!(
+                pool,
+                account,
+                retry_at,
+                "this borrower was owed an action that was not made; re-flagged to be \
+                 retried at this ledger"
+            );
+        }
+        Ok(_settled) => {
+            clear_recheck_if_flagged(store, pool, account, flagged_at).await?;
+        }
+        Err(AuctioneerError::Store(error)) => return Err(LiquidatorError::Store(error)),
+        Err(error) => {
+            let retry_at = move_flag_forward(store, pool, account, flagged_at, tick).await?;
+            tracing::warn!(
+                pool,
+                account,
+                %error,
+                retry_at,
+                "acting on this borrower failed; re-flagged to be retried at this ledger"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn clear_recheck_if_flagged(
+    store: &Store,
+    pool: &str,
+    account: &str,
+    flagged_at: Option<u32>,
+) -> Result<(), LiquidatorError> {
+    if let Some(flagged_at) = flagged_at {
+        match store.clear_recheck(pool, account, flagged_at).await {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!(
+                pool,
+                account,
+                "the flag was raised again while this was deciding; leaving it for the next pass"
+            ),
+            Err(error) => return Err(LiquidatorError::Store(error)),
+        }
+    }
+    Ok(())
+}
+
+/// What [`recheck_batch_with`] does with each borrower [`Auctioneer::decide`]
+/// answered for: act on it (optionally through a submission queue), or — in
+/// alert-only mode — only clear the recheck flag without ever calling
+/// [`Auctioneer::act`]. Making this an enum rather than a bool plus an
+/// `Option<&SubmissionQueue>` makes passing a queue in alert-only mode
+/// unrepresentable.
+#[derive(Clone, Copy)]
+enum RecheckAction<'a> {
+    /// Call [`Auctioneer::act`], submitting through the queue when `Some`.
+    Act(Option<&'a SubmissionQueue>),
+    /// Clear each decided borrower's flag without calling [`Auctioneer::act`].
+    AlertOnly,
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn recheck_batch(
+    auctioneer: &Auctioneer<'_>,
+    store: &Store,
+    pool: &str,
+    batch: &[TrackedUser],
+    tick: LedgerTick,
+    submit: Option<&SubmissionQueue>,
+    shutdown: &watch::Receiver<bool>,
+    instruments: &Instruments,
+) -> Result<(), LiquidatorError> {
+    recheck_batch_with(
+        auctioneer,
+        store,
+        pool,
+        batch,
+        tick,
+        RecheckAction::Act(submit),
+        shutdown,
+        instruments,
+    )
+    .await
 }
 
 /// Instruments what [`Auctioneer::act`] answered for one borrower, and
@@ -1928,7 +2045,7 @@ struct AuctioneerContext<'a> {
     pools: &'a [String],
     auctioneer: &'a Auctioneer<'a>,
     cadence: AuctioneerCadence,
-    submission_queue: Option<&'a SubmissionQueue>,
+    action: RecheckAction<'a>,
     shutdown: &'a watch::Receiver<bool>,
     instruments: &'a Instruments,
 }
@@ -2029,10 +2146,16 @@ async fn auctioneer_tick(
     tick: LedgerTick,
     state: &mut AuctioneerState,
 ) -> Result<(), LiquidatorError> {
-    let submit = if state.gate.observe(tick, ctx.cadence.startup_delay_ledgers) {
-        ctx.submission_queue
-    } else {
-        None
+    ctx.auctioneer.retry_dropped_alerts();
+    let action = match ctx.action {
+        RecheckAction::AlertOnly => RecheckAction::AlertOnly,
+        RecheckAction::Act(queue) => {
+            if state.gate.observe(tick, ctx.cadence.startup_delay_ledgers) {
+                RecheckAction::Act(queue)
+            } else {
+                RecheckAction::Act(None)
+            }
+        }
     };
 
     for pool in ctx.pools {
@@ -2083,13 +2206,13 @@ async fn auctioneer_tick(
             Ok(batch) => batch,
             Err(error) => return Err(LiquidatorError::Store(error)),
         };
-        recheck_batch(
+        recheck_batch_with(
             ctx.auctioneer,
             ctx.store,
             pool,
             &batch,
             tick,
-            submit,
+            action,
             ctx.shutdown,
             ctx.instruments,
         )
@@ -2115,7 +2238,7 @@ async fn auctioneer_loop(
     pools: &[String],
     auctioneer: &Auctioneer<'_>,
     cadence: AuctioneerCadence,
-    submission_queue: Option<&SubmissionQueue>,
+    action: RecheckAction<'_>,
     mut tick_rx: watch::Receiver<LedgerTick>,
     shutdown: &watch::Receiver<bool>,
     instruments: &Instruments,
@@ -2125,7 +2248,7 @@ async fn auctioneer_loop(
         pools,
         auctioneer,
         cadence,
-        submission_queue,
+        action,
         shutdown,
         instruments,
     };
@@ -2484,6 +2607,42 @@ struct Queues {
     filler: Option<SubmissionQueue>,
 }
 
+/// Whether [`Service::run`] starts the auctioneer, the filler (whose unwind
+/// pass lives in that task) and the submission queues. Alert-only does
+/// not: those are the tasks that create auctions, fill them and unwind a
+/// position.
+fn trading_tasks_enabled(config: &ServiceConfig) -> bool {
+    !config.alert_only
+}
+
+/// Runs `start` only when [`trading_tasks_enabled`] is true. Alert-only
+/// logs and returns `false` without calling it, so the closure that
+/// spawns those tasks never runs.
+fn start_trading_tasks(config: &ServiceConfig, start: impl FnOnce()) -> bool {
+    if !trading_tasks_enabled(config) {
+        tracing::info!(
+            "alert-only: the auctioneer, the filler and unwind are not started, and no \
+             transaction will be submitted"
+        );
+        return false;
+    }
+    start();
+    true
+}
+
+/// Pool address to the display name from the pools file, for the body of
+/// an eligibility alert. The address stays the notification's dedup key.
+fn pool_names(pools: &[PoolConfig]) -> BTreeMap<String, String> {
+    pools
+        .iter()
+        .filter_map(|pool| {
+            pool.name
+                .as_ref()
+                .map(|name| (pool.address.clone(), name.clone()))
+        })
+        .collect()
+}
+
 /// Builds and spawns one queue worker per **distinct** signing key when
 /// armed — `!dry_run`, the one gate into live trading `DRY_RUN`'s default
 /// makes safe — and returns the handles each role submits through.
@@ -2583,6 +2742,9 @@ fn spawn_auctioneer(
     pools: Vec<String>,
     submission_queue: Option<SubmissionQueue>,
     instruments: Instruments,
+    notifier: Arc<Notifier>,
+    network_passphrase: String,
+    pool_names: BTreeMap<String, String>,
     tick_rx: watch::Receiver<LedgerTick>,
     shutdown: &watch::Receiver<bool>,
 ) {
@@ -2596,13 +2758,58 @@ fn spawn_auctioneer(
         let submitter = signer
             .as_deref()
             .map(|signer| Submitter::new(&rpc, &network, signer, tx_config));
-        let auctioneer = Auctioneer::new(&rpc, &store, config, submitter);
+        let auctioneer = Auctioneer::new(&rpc, &store, config, submitter).with_alerts(
+            notifier,
+            network_passphrase,
+            pool_names,
+        );
         auctioneer_loop(
             &store,
             &pools,
             &auctioneer,
             cadence,
-            submission_queue.as_ref(),
+            RecheckAction::Act(submission_queue.as_ref()),
+            tick_rx,
+            &shutdown,
+            &instruments,
+        )
+        .await
+    });
+}
+
+/// The alert-only watch: the auctioneer's scans and [`Auctioneer::decide`],
+/// and not [`Auctioneer::act`], a [`Submitter`], or a submission queue.
+/// `decide` is what raises [`NotificationKind::PositionEligible`].
+#[allow(clippy::too_many_arguments)]
+fn spawn_eligibility_watch(
+    tasks: &mut JoinSet<Result<(), LiquidatorError>>,
+    rpc: &RpcClient,
+    store: &Store,
+    config: AuctioneerConfig,
+    cadence: AuctioneerCadence,
+    pools: Vec<String>,
+    notifier: Arc<Notifier>,
+    network_passphrase: String,
+    pool_names: BTreeMap<String, String>,
+    instruments: Instruments,
+    tick_rx: watch::Receiver<LedgerTick>,
+    shutdown: &watch::Receiver<bool>,
+) {
+    let rpc = rpc.clone();
+    let store = store.clone();
+    let shutdown = shutdown.clone();
+    tasks.spawn(async move {
+        let auctioneer = Auctioneer::new(&rpc, &store, config, None).with_alerts(
+            notifier,
+            network_passphrase,
+            pool_names,
+        );
+        auctioneer_loop(
+            &store,
+            &pools,
+            &auctioneer,
+            cadence,
+            RecheckAction::AlertOnly,
             tick_rx,
             &shutdown,
             &instruments,
@@ -2807,6 +3014,11 @@ impl Service {
         config: &ServiceConfig,
         keys: SigningKeys,
     ) -> Result<Vec<String>, LiquidatorError> {
+        refuse_alert_only(
+            config.alert_only,
+            config.dry_run,
+            keys.filler.is_some() || keys.auctioneer.is_some(),
+        )?;
         // Spec §10 makes this a deploy smoke test "against chain **and the
         // database**": a check that passes against an unreachable instance
         // or a wrong password is precisely the failure it exists to catch,
@@ -2821,7 +3033,8 @@ impl Service {
         );
 
         let rpc = RpcClient::from_config(&config.chain)?;
-        let (validations, mut warnings) = validate(&rpc, &config.pools).await?;
+        let (validations, mut warnings) =
+            validate_pools(&rpc, &config.pools, !config.alert_only).await?;
         let signing = SigningContext::from_config(config, keys)?;
         warnings.extend(validate_filler(&rpc, config, &signing).await?);
         log_http(config.http);
@@ -2864,6 +3077,14 @@ impl Service {
     // its order — can be read end to end.
     #[allow(clippy::too_many_lines)]
     pub async fn run(config: ServiceConfig, keys: SigningKeys) -> Result<(), LiquidatorError> {
+        // Before the store is opened. `Args::signing_keys` already refuses
+        // this for the binary; a caller that built `ServiceConfig` itself
+        // hits the same rule here.
+        refuse_alert_only(
+            config.alert_only,
+            config.dry_run,
+            keys.filler.is_some() || keys.auctioneer.is_some(),
+        )?;
         // Installed before anything that takes time. Seeding a busy pool
         // is tens of seconds of sequential round trips, and until this is
         // in place a `SIGTERM` in that window reaches the default handler
@@ -2879,7 +3100,8 @@ impl Service {
         store.migrate().await?;
 
         let rpc = RpcClient::from_config(&config.chain)?;
-        let (validations, mut warnings) = validate(&rpc, &config.pools).await?;
+        let (validations, mut warnings) =
+            validate_pools(&rpc, &config.pools, !config.alert_only).await?;
         // Both validations run before anything is spawned or seeded: a
         // configuration this bot will refuse should cost one round trip,
         // not a full seed of every pool first.
@@ -2945,7 +3167,7 @@ impl Service {
             });
         }
 
-        let seed_sources = build_seed_sources(&config.seed)?;
+        let seed_sources = build_seed_sources(&config.seed, &config.pools)?;
         let needs_reseed = seed_pools_needing_it(
             &rpc,
             &store,
@@ -2975,11 +3197,11 @@ impl Service {
         // `None`, once (and only once) every poller has stopped.
         drop(message_tx);
 
-        let queues = spawn_queues(&mut tasks, &rpc, &signing, config.dry_run, &shutdown_rx);
-
         let auctioneer_config = auctioneer_config_from(&config, &signing);
         let filler_config = filler_config_from(&config, &signing);
         let auctioneer_cadence = auctioneer_cadence_from(&config);
+        let pool_names = pool_names(&config.pools);
+        let network_passphrase = config.chain.network_passphrase.clone();
 
         // The deciding tasks' own view of the tick, published by the
         // tracker task only after it has acknowledged one (see
@@ -3001,34 +3223,56 @@ impl Service {
             poller_config,
             &shutdown_rx,
         );
-        spawn_auctioneer(
-            &mut tasks,
-            &rpc,
-            &store,
-            &signing,
-            auctioneer_config,
-            auctioneer_cadence,
-            pool_addresses,
-            queues.auctioneer,
-            instruments.clone(),
-            tick_rx.clone(),
-            &shutdown_rx,
-        );
-        spawn_filler(
-            &mut tasks,
-            &rpc,
-            &store,
-            &signing,
-            filler_config,
-            config.pools.clone(),
-            config.xlm_fee_reserve,
-            config.startup_delay_ledgers,
-            queues.filler,
-            Arc::clone(&notifier),
-            Arc::clone(&instruments.metrics),
-            tick_rx,
-            &shutdown_rx,
-        );
+        let trading = start_trading_tasks(&config, || {
+            let queues = spawn_queues(&mut tasks, &rpc, &signing, config.dry_run, &shutdown_rx);
+            spawn_auctioneer(
+                &mut tasks,
+                &rpc,
+                &store,
+                &signing,
+                auctioneer_config.clone(),
+                auctioneer_cadence,
+                pool_addresses.clone(),
+                queues.auctioneer,
+                instruments.clone(),
+                Arc::clone(&notifier),
+                network_passphrase.clone(),
+                pool_names.clone(),
+                tick_rx.clone(),
+                &shutdown_rx,
+            );
+            spawn_filler(
+                &mut tasks,
+                &rpc,
+                &store,
+                &signing,
+                filler_config,
+                config.pools.clone(),
+                config.xlm_fee_reserve,
+                config.startup_delay_ledgers,
+                queues.filler,
+                Arc::clone(&notifier),
+                Arc::clone(&instruments.metrics),
+                tick_rx.clone(),
+                &shutdown_rx,
+            );
+        });
+        if !trading {
+            spawn_eligibility_watch(
+                &mut tasks,
+                &rpc,
+                &store,
+                auctioneer_config,
+                auctioneer_cadence,
+                pool_addresses,
+                Arc::clone(&notifier),
+                network_passphrase,
+                pool_names,
+                instruments.clone(),
+                tick_rx,
+                &shutdown_rx,
+            );
+        }
 
         let cadence = tracker_cadence_from(&config);
         let state = LoopState {
@@ -3316,6 +3560,8 @@ mod tests {
             supported_bid: bid.iter().map(|asset| (*asset).to_string()).collect(),
             supported_lot: lot.iter().map(|asset| (*asset).to_string()).collect(),
             profits: Vec::new(),
+            name: None,
+            seed_file: None,
         }
     }
 
@@ -3525,6 +3771,46 @@ mod tests {
             message.contains(BACKSTOP_A) && message.contains(BACKSTOP_B),
             "the message should name both backstops: {message}"
         );
+        Ok(())
+    }
+
+    /// Alert-only runs no filler, so pools with distinct backstops (every
+    /// Precept mainnet market has its own) are accepted together.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn alert_only_allows_pools_with_different_backstops(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let _store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        script_pool(
+            &rpc,
+            POOL_A,
+            BACKSTOP_A,
+            PoolStatus::Active.code(),
+            &[usable_reserve()],
+            LEDGER,
+        );
+        script_pool(
+            &rpc,
+            POOL_B,
+            BACKSTOP_B,
+            PoolStatus::Active.code(),
+            &[usable_reserve()],
+            LEDGER,
+        );
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pools = vec![
+            pool_config(POOL_A, USDC, &[USDC], &["*"]),
+            pool_config(POOL_B, USDC, &[USDC], &["*"]),
+        ];
+
+        let (validations, warnings) = validate_pools(&client, &pools, false)
+            .await
+            .expect("alert-only accepts distinct backstops");
+        assert_eq!(validations.len(), 2);
+        assert_eq!(validations[0].backstop, BACKSTOP_A);
+        assert_eq!(validations[1].backstop, BACKSTOP_B);
+        assert!(warnings.is_empty(), "{warnings:?}");
         Ok(())
     }
 
@@ -6223,7 +6509,7 @@ mod tests {
             pools: &pools,
             auctioneer: &auctioneer,
             cadence,
-            submission_queue: None,
+            action: RecheckAction::Act(None),
             shutdown: &shutdown,
             instruments: &instruments,
         };
@@ -6272,6 +6558,272 @@ mod tests {
             );
         }
         assert_eq!(rpc.remaining(), 0, "every scripted read was made");
+        Ok(())
+    }
+
+    /// Alert-only tick sends `PositionEligible` and clears the recheck flag
+    /// without calling `Auctioneer::act`, recording a creation, or unlocking
+    /// the submission startup gate.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn alert_only_tick_alerts_and_clears_recheck_without_acting(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let account = synthetic_debtor();
+        script_snapshot_bad_debt(&rpc, &account);
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let (instruments, recording) = recording_instruments();
+        let auctioneer = Auctioneer::new(&client, &store, auctioneer_config(), None).with_alerts(
+            Arc::clone(&instruments.notifier),
+            crate::config::NetworkName::Mainnet.passphrase(),
+            BTreeMap::from([(harness::POOL.to_string(), "USPC/USDC".to_string())]),
+        );
+        let (_flag, shutdown) = watch::channel(false);
+        let cadence = AuctioneerCadence {
+            refresh_batch: 10,
+            oracle_scan_ledgers: 0,
+            oracle_phase: 0,
+            full_scan_ledgers: 0,
+            full_phase: 0,
+            scan_health_factor: 0,
+            price_delta_bps: 0,
+            startup_delay_ledgers: 0,
+        };
+        let pools = vec![harness::POOL.to_string()];
+        let ctx = AuctioneerContext {
+            store: &store,
+            pools: &pools,
+            auctioneer: &auctioneer,
+            cadence,
+            action: RecheckAction::AlertOnly,
+            shutdown: &shutdown,
+            instruments: &instruments,
+        };
+        let mut state = AuctioneerState::default();
+        let tick = harness::fixture_tick();
+
+        store
+            .upsert_user(&tracked_user(&account, tick.sequence))
+            .await
+            .expect("seed the row");
+        store
+            .flag_recheck(harness::POOL, &account, tick.sequence)
+            .await
+            .expect("flag");
+
+        auctioneer_tick(&ctx, tick, &mut state)
+            .await
+            .expect("alert-only tick");
+        assert!(
+            instruments
+                .notifier
+                .drain(std::time::Duration::from_secs(2))
+                .await
+        );
+        let sent = recording.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].kind, NotificationKind::PositionEligible);
+        assert_eq!(sent[0].account.as_deref(), Some(account.as_str()));
+        assert!(
+            store
+                .users_needing_recheck(harness::POOL, 10)
+                .await
+                .expect("recheck")
+                .is_empty(),
+            "alert-only clears the recheck flag after deciding"
+        );
+        let creations: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM creations WHERE pool = $1 AND account = $2")
+                .bind(harness::POOL)
+                .bind(&account)
+                .fetch_one(store.pool())
+                .await
+                .expect("count creations");
+        assert_eq!(creations, 0, "alert-only must never call act");
+        assert!(
+            !state.gate.unlocked,
+            "alert-only must never observe or unlock the submission gate"
+        );
+        Ok(())
+    }
+
+    /// When more than 64 distinct eligibility alerts drop while every notifier
+    /// permit is occupied, alert-only keeps the first 64 in the retry buffer
+    /// and moves each overflowed borrower's recheck flag forward so it stays
+    /// eligible for retry once permits free up.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn alert_only_overflowed_dropped_alerts_keep_recheck_flag(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        use crate::notifier::{Delivery, NotificationChannel, NotifyError, NOTIFY_IN_FLIGHT};
+
+        struct Hold {
+            sent: Mutex<Vec<Notification>>,
+            release: Arc<tokio::sync::Notify>,
+            released: AtomicBool,
+        }
+
+        impl NotificationChannel for Arc<Hold> {
+            fn name(&self) -> &'static str {
+                "hold"
+            }
+
+            fn send<'a>(
+                &'a self,
+                notification: &'a Notification,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+                Box::pin(async move {
+                    loop {
+                        let notified = self.release.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.released.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    self.sent
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(notification.clone());
+                    Ok(())
+                })
+            }
+        }
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let hold = Arc::new(Hold {
+            sent: Mutex::new(Vec::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            released: AtomicBool::new(false),
+        });
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&hold)),
+            std::time::Duration::from_hours(24),
+        ));
+        for index in 0..NOTIFY_IN_FLIGHT {
+            assert_eq!(
+                notifier.notify(Notification {
+                    kind: NotificationKind::RpcFailing,
+                    severity: Severity::High,
+                    pool: format!("hold-{index}"),
+                    account: None,
+                    message: "hold".to_string(),
+                }),
+                Delivery::Queued
+            );
+        }
+
+        let instruments = Instruments {
+            metrics: Arc::new(Metrics::new()),
+            notifier: Arc::clone(&notifier),
+        };
+        let auctioneer = Auctioneer::new(&client, &store, auctioneer_config(), None).with_alerts(
+            Arc::clone(&notifier),
+            crate::config::NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        let (_flag, shutdown) = watch::channel(false);
+        let tick = harness::fixture_tick();
+
+        // 65 distinct borrowers: the first 64 fit in `pending_alerts` and
+        // clear their flags; the 65th overflows and moves its flag forward.
+        let accounts: Vec<String> = (100_u8..165_u8).map(synthetic_account).collect();
+        for account in &accounts {
+            store
+                .upsert_user(&tracked_user(account, tick.sequence))
+                .await
+                .expect("seed user");
+            store
+                .flag_recheck(harness::POOL, account, tick.sequence)
+                .await
+                .expect("flag");
+            let batch = store
+                .users_needing_recheck(harness::POOL, 1)
+                .await
+                .expect("read flagged");
+            assert_eq!(batch.len(), 1);
+            assert_eq!(&batch[0].account, account);
+            script_snapshot_bad_debt(&rpc, account);
+            recheck_batch_with(
+                &auctioneer,
+                &store,
+                harness::POOL,
+                &batch,
+                tick,
+                RecheckAction::AlertOnly,
+                &shutdown,
+                &instruments,
+            )
+            .await
+            .expect("alert-only recheck");
+        }
+
+        let overflow = accounts.last().expect("65th account");
+        let remaining = store
+            .users_needing_recheck(harness::POOL, 10)
+            .await
+            .expect("remaining flagged");
+        assert_eq!(
+            remaining.len(),
+            1,
+            "only the overflowed borrower stays flagged"
+        );
+        assert_eq!(&remaining[0].account, overflow);
+        assert_eq!(
+            remaining[0].recheck_ledger,
+            Some(tick.sequence + 1),
+            "overflowed borrower moved forward for retry"
+        );
+
+        // Once permits free up, retrying the buffer plus re-running the
+        // flagged borrower delivers every one of the 65 alerts.
+        hold.released.store(true, Ordering::SeqCst);
+        hold.release.notify_waiters();
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        for _ in 0..8 {
+            auctioneer.retry_dropped_alerts();
+            assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        }
+        script_snapshot_bad_debt(&rpc, overflow);
+        recheck_batch_with(
+            &auctioneer,
+            &store,
+            harness::POOL,
+            &remaining,
+            LedgerTick {
+                sequence: tick.sequence + 1,
+                close_time: tick.close_time,
+            },
+            RecheckAction::AlertOnly,
+            &shutdown,
+            &instruments,
+        )
+        .await
+        .expect("retry overflowed borrower");
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        assert!(store
+            .users_needing_recheck(harness::POOL, 10)
+            .await
+            .expect("cleared after delivery")
+            .is_empty());
+        let delivered: BTreeSet<String> = hold
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|note| note.kind == NotificationKind::PositionEligible)
+            .filter_map(|note| note.account.clone())
+            .collect();
+        assert_eq!(delivered.len(), 65, "all 65 distinct alerts delivered");
         Ok(())
     }
 
@@ -6334,7 +6886,7 @@ mod tests {
             pools: &pools,
             auctioneer: &auctioneer,
             cadence,
-            submission_queue: Some(&queue),
+            action: RecheckAction::Act(Some(&queue)),
             shutdown: &shutdown,
             instruments: &instruments,
         };
@@ -7304,6 +7856,8 @@ mod tests {
             supported_bid: vec!["*".to_string()],
             supported_lot: vec!["*".to_string()],
             profits: Vec::new(),
+            name: None,
+            seed_file: None,
         }
     }
 
@@ -7330,6 +7884,7 @@ mod tests {
             pools,
             run_mode: RunMode::Loop,
             dry_run,
+            alert_only: false,
             poll_interval: std::time::Duration::from_millis(1),
             user_refresh_ledgers: 100,
             refresh_batch: 10,
@@ -7356,6 +7911,27 @@ mod tests {
             http: None,
             telegram: None,
         }
+    }
+
+    #[test]
+    fn alert_only_does_not_start_the_auctioneer_or_the_filler() {
+        let config = filler_service_config(Vec::new(), true, 0);
+        assert!(trading_tasks_enabled(&config));
+        let mut started = false;
+        assert!(start_trading_tasks(&config, || started = true));
+        assert!(started);
+
+        let alert_only = ServiceConfig {
+            alert_only: true,
+            ..config
+        };
+        assert!(!trading_tasks_enabled(&alert_only));
+        let mut started = false;
+        assert!(!start_trading_tasks(&alert_only, || started = true));
+        assert!(
+            !started,
+            "alert-only must not spawn the auctioneer, the filler or a submission queue"
+        );
     }
 
     /// The keyless dry-run filler the two loop tests run: no signer, so

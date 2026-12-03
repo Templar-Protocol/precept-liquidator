@@ -93,6 +93,45 @@ delivery that fails, and one that finds every in-flight permit taken, is
 written there instead. So a channel that is down costs the operator a
 report read in the log rather than in the chat, and nothing else.
 
+## Alert-only
+
+Set `ALERT_ONLY=true` to watch configured pools and post a Telegram alert
+when a borrower's health factor is at or below `LIQ_HF_THRESHOLD`
+(default `0.998`), without starting the auctioneer, the filler, or
+unwind. No submission queue is spawned. The same alert also fires from a
+normal run, through the existing notifier: one message per pool, account
+and `position_eligible`, suppressed for
+`FAILURE_NOTIFICATION_COOLDOWN_HOURS` (default 24).
+
+`ALERT_ONLY=true` requires `DRY_RUN=true`. If `FILLER_SECRET_KEY` or
+`AUCTIONEER_SECRET_KEY` is set, the process exits `2` and does not start.
+Leave both unset. Do not put either key, the Telegram token, or the RPC
+key in a file that is committed.
+
+```bash
+DRY_RUN=true
+ALERT_ONLY=true
+RPC_URL=https://mainnet.sorobanrpc.com
+RPC_API_KEY=...            # secret, environment only
+NETWORK=mainnet
+POOLS_FILE=./pools.toml
+DATABASE_URL=postgres://...
+TELEGRAM_BOT_TOKEN=...     # secret, environment only
+TELEGRAM_CHAT_ID=...
+# optional, when the analytics API does not list a pool:
+# SEED_FILE=./seed.toml
+```
+
+`pools.example.toml` includes the USPC/USDC mainnet pool. A commented
+placeholder marks earnUSDC/USDC until that pool's address is pinned. A
+pool the public market list omits can set `seed_file` on its `[[pools]]`
+table; the file has the same `[accounts]` shape as `SEED_FILE`.
+
+The message names the pool, the account, the health factor, collateral
+and debt (asset, amount, and the value in the pool oracle's units), and
+a stellar.expert link on mainnet and testnet. Delivery is the existing
+Telegram channel. Without a token and chat id the same text is logged.
+
 ## Quickstart
 
 ```bash

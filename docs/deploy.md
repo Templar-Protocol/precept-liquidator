@@ -150,11 +150,13 @@ it make a decision — a busy pool costs a real seed pass, which the log
 shows starting and finishing. What to watch:
 
 - **Logs.** The first line names whether it is armed
-  (`dry_run = <bool>` and either "dry-run: no transaction will be
-  submitted" or "LIVE: transactions will be submitted"). After that,
-  watch for a decision naming a borrower, a planned liquidation percent,
-  and a planned fill — the same log lines an armed run would produce, one
-  step earlier.
+  (`dry_run = <bool>`, `alert_only = <bool>`) followed by one of three
+  banners: `"alert-only: watching for liquidatable positions; the
+  auctioneer, filler and unwind are not started"`, `"dry-run: no
+  transaction will be submitted"`, or `"LIVE: transactions will be
+  submitted"`. After that, in dry-run or live mode, watch for a decision
+  naming a borrower, a planned liquidation percent, and a planned fill —
+  the same log lines an armed run would produce, one step earlier.
 - **`/metrics`**, if `PORT` or `HTTP_PORT` is set: `creations_total` and
   `fills_total` count dry-run attempts exactly like armed ones (the
   `result` label is `attempted` either way — dry-run never reaches
@@ -171,6 +173,20 @@ shows starting and finishing. What to watch:
 A dry run's decisions are still written to the store's `creations` and
 `fills` audit tables (with `dry_run = true`), so what it would have done
 is durable and reviewable, not just a log line that scrolled past.
+
+### Alert-only
+
+`ALERT_ONLY=true` is the locked watch: `DRY_RUN` must stay `true`, and
+`FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY` must both be unset or the
+process exits `2` before it follows a pool. The auctioneer, the filler
+and unwind are not started, and no submission queue is spawned. The
+poller and tracker still run. A borrower whose health factor is at or
+below `LIQ_HF_THRESHOLD` raises `position_eligible` through the same
+Telegram notifier a normal run uses — one message per pool, account and
+kind, on `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (24 by default). That
+alert also fires from a normal run. The README's alert-only section is
+the runbook: token and chat id, RPC key, `ALERT_ONLY`, `DRY_RUN`, and
+the pools file.
 
 ## 5. Arm it
 

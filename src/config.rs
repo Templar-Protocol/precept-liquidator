@@ -255,6 +255,13 @@ pub struct PoolConfig {
     pub supported_lot: Vec<String>,
     /// Ordered profit rules; the first match wins.
     pub profits: Vec<ProfitRule>,
+    /// Display name for alerts (`USPC/USDC`). Absent when the pools file
+    /// omits it. The notification's dedup key stays the pool address.
+    pub name: Option<String>,
+    /// Optional seed file for this pool, in `SEED_FILE`'s `[accounts]`
+    /// shape, for a market the analytics API does not list. Loaded in
+    /// addition to `SEED_FILE`; a path already loaded that way is skipped.
+    pub seed_file: Option<std::path::PathBuf>,
 }
 
 #[derive(serde::Deserialize)]
@@ -273,6 +280,10 @@ struct RawPool {
     supported_lot: Vec<String>,
     #[serde(default)]
     profits: Vec<ProfitRule>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    seed_file: Option<std::path::PathBuf>,
 }
 
 #[derive(serde::Deserialize)]
@@ -341,6 +352,7 @@ pub fn parse_pools(text: &str) -> Result<Vec<PoolConfig>, LiquidatorError> {
                 )));
             }
         };
+        let name = pool.name.filter(|name| !name.trim().is_empty());
         pools.push(PoolConfig {
             address: pool.address,
             primary_asset: pool.primary_asset,
@@ -352,6 +364,8 @@ pub fn parse_pools(text: &str) -> Result<Vec<PoolConfig>, LiquidatorError> {
             supported_bid: pool.supported_bid,
             supported_lot: pool.supported_lot,
             profits: pool.profits,
+            name,
+            seed_file: pool.seed_file,
         });
     }
     Ok(pools)
@@ -523,6 +537,10 @@ pub struct ServiceConfig {
     pub run_mode: RunMode,
     /// Whether submissions are suppressed. Still true by default.
     pub dry_run: bool,
+    /// Watch for liquidatable positions and alert, and never start the
+    /// auctioneer, the filler or a submission queue. Requires `dry_run`
+    /// and refuses either signing key. See `refuse_alert_only`.
+    pub alert_only: bool,
     /// How often the poller asks for chain head.
     pub poll_interval: std::time::Duration,
     /// A user's row older than this many ledgers is refreshed.
@@ -618,6 +636,25 @@ pub struct Args {
         value_parser = strict_bool,
     )]
     pub dry_run: bool,
+
+    /// Watch pools and alert when a position is eligible for liquidation,
+    /// and do not start the auctioneer, the filler, unwind, or any
+    /// submission queue.
+    ///
+    /// Requires `DRY_RUN=true`. A non-empty `FILLER_SECRET_KEY` or
+    /// `AUCTIONEER_SECRET_KEY` is a startup error (an empty value counts as
+    /// unset, matching `main`): alert-only never signs, and a configured key
+    /// is refused rather than ignored. The parser is the same strict
+    /// `true`/`false` as `DRY_RUN`.
+    #[arg(
+        long,
+        env = "ALERT_ONLY",
+        num_args = 0..=1,
+        default_value = "false",
+        default_missing_value = "true",
+        value_parser = strict_bool,
+    )]
+    pub alert_only: bool,
 
     /// Log output format.
     #[arg(long, env = "LOG_FORMAT", value_enum, default_value = "text")]
@@ -1129,6 +1166,7 @@ impl Args {
             pools,
             run_mode: self.run_mode,
             dry_run: self.dry_run,
+            alert_only: self.alert_only,
             poll_interval: std::time::Duration::from_millis(self.poll_interval_ms),
             user_refresh_ledgers: self.user_refresh_ledgers,
             refresh_batch: self.refresh_batch,
@@ -1190,6 +1228,14 @@ impl Args {
         filler: Option<String>,
         auctioneer: Option<String>,
     ) -> Result<SigningKeys, LiquidatorError> {
+        // Before either secret is parsed, so a key that is present is
+        // refused as a key rather than as a malformed one, and the error
+        // never has to describe the value.
+        refuse_alert_only(
+            self.alert_only,
+            self.dry_run,
+            filler.is_some() || auctioneer.is_some(),
+        )?;
         let keys = SigningKeys {
             auctioneer: parse_signing_key("AUCTIONEER_SECRET_KEY", auctioneer)?,
             filler: parse_signing_key("FILLER_SECRET_KEY", filler)?,
@@ -1220,6 +1266,44 @@ impl Args {
         }
         Ok(keys)
     }
+}
+
+/// Alert-only may watch and report, and must not be able to sign.
+///
+/// `ALERT_ONLY=true` requires `DRY_RUN=true`. Either signing key being
+/// configured — present, even if it would not parse — is a startup error.
+/// An empty value is unset, the same rule `main` applies before it calls
+/// [`Args::signing_keys`]. The message names the variables and never the
+/// secret.
+///
+/// # Errors
+///
+/// [`LiquidatorError::Config`] when alert-only is combined with live
+/// trading or with a signing key.
+pub(crate) fn refuse_alert_only(
+    alert_only: bool,
+    dry_run: bool,
+    signing_key_set: bool,
+) -> Result<(), LiquidatorError> {
+    if !alert_only {
+        return Ok(());
+    }
+    if !dry_run {
+        return Err(LiquidatorError::Config(
+            "ALERT_ONLY requires DRY_RUN=true: alert-only watches for liquidatable positions \
+             and never submits a transaction"
+                .to_string(),
+        ));
+    }
+    if signing_key_set {
+        return Err(LiquidatorError::Config(
+            "ALERT_ONLY refuses a signing key: unset FILLER_SECRET_KEY and \
+             AUCTIONEER_SECRET_KEY. Alert-only never signs, and a configured key is refused \
+             rather than ignored"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// One optional secret key, parsed with `name` on the error rather than the
@@ -1319,6 +1403,48 @@ mod tests {
         assert_clean_environment();
         let args = Args::try_parse_from(["liquidator"]).unwrap();
         assert!(args.dry_run, "dry-run must default to true");
+        assert!(!args.alert_only, "alert-only must default to false");
+    }
+
+    #[test]
+    fn alert_only_requires_dry_run_and_refuses_signing_keys() {
+        let live = parse(&["liquidator", "--alert-only=true", "--dry-run=false"]);
+        let error = live
+            .signing_keys(None, None)
+            .expect_err("live trading")
+            .to_string();
+        assert!(error.contains("ALERT_ONLY"), "{error}");
+        assert!(error.contains("DRY_RUN"), "{error}");
+
+        let watching = parse(&["liquidator", "--alert-only=true"]);
+        assert!(watching.dry_run);
+        let filler = watching
+            .signing_keys(Some("secret-filler".into()), None)
+            .expect_err("filler key")
+            .to_string();
+        assert!(filler.contains("FILLER_SECRET_KEY"), "{filler}");
+        assert!(
+            !filler.contains("secret-filler"),
+            "the error must not echo the secret: {filler}"
+        );
+        let auctioneer = watching
+            .signing_keys(None, Some("secret-auctioneer".into()))
+            .expect_err("auctioneer key")
+            .to_string();
+        assert!(auctioneer.contains("AUCTIONEER_SECRET_KEY"), "{auctioneer}");
+        assert!(!auctioneer.contains("secret-auctioneer"), "{auctioneer}");
+
+        let keys = watching
+            .signing_keys(None, None)
+            .expect("dry-run with no keys");
+        assert!(keys.filler.is_none());
+        assert!(keys.auctioneer.is_none());
+    }
+
+    #[test]
+    fn alert_only_near_miss_spellings_are_refused() {
+        assert!(Args::try_parse_from(["liquidator", "--alert-only=yes"]).is_err());
+        assert!(Args::try_parse_from(["liquidator", "--alert-only=1"]).is_err());
     }
 
     #[test]
@@ -1380,6 +1506,7 @@ mod tests {
             "HIGH_FEE",
             "TX_POLL_LEDGERS",
             "DRY_RUN",
+            "ALERT_ONLY",
             "LOG_FORMAT",
             "DATABASE_MAX_CONNECTIONS",
             "POOLS_FILE",
@@ -2346,6 +2473,44 @@ supported_lot = ["*"]
         assert!(Args::try_parse_from(["liquidator", "--price-delta-bps", "0"]).is_err());
     }
 
+    /// `name` and `seed_file` are optional. A blank name is the same as
+    /// omitting it: the alert then carries only the pool address.
+    #[test]
+    fn a_pool_may_name_itself_and_carry_a_seed_file() {
+        let pools = parse_pools(
+            r#"
+            [[pools]]
+            name = "USPC/USDC"
+            address = "CPOOL"
+            primary_asset = "CPRIMARY"
+            min_primary_collateral = "0"
+            min_health_factor = 1.5
+            default_profit_bps = 1000
+            supported_bid = ["*"]
+            supported_lot = ["*"]
+            seed_file = "seeds/uspc.toml"
+
+            [[pools]]
+            name = ""
+            address = "COTHER"
+            primary_asset = "CPRIMARY"
+            min_primary_collateral = "0"
+            min_health_factor = 1.5
+            default_profit_bps = 1000
+            supported_bid = ["*"]
+            supported_lot = ["*"]
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(pools[0].name.as_deref(), Some("USPC/USDC"));
+        assert_eq!(
+            pools[0].seed_file.as_deref(),
+            Some(std::path::Path::new("seeds/uspc.toml"))
+        );
+        assert!(pools[1].name.is_none());
+        assert!(pools[1].seed_file.is_none());
+    }
+
     /// The first pool of the sample file, for struct-update syntax in the
     /// rule tests below.
     fn sample_pool() -> PoolConfig {
@@ -2820,7 +2985,15 @@ supported_lot = ["*"]
         // The annotated example is a file the bot accepts; with
         // `deny_unknown_fields` on every table, that also proves each of
         // its keys is real.
-        parse_pools(&read_file("pools.example.toml")).expect("pools.example.toml parses");
+        let example =
+            parse_pools(&read_file("pools.example.toml")).expect("pools.example.toml parses");
+        assert!(
+            example.iter().any(|pool| {
+                pool.address == "CAQUAPB65UWMBBXGLANN7PCJ5XI6W2RKNMP6EAD3BIWD2RYEU6G755NZ"
+                    && pool.name.as_deref() == Some("USPC/USDC")
+            }),
+            "pools.example.toml must carry the USPC/USDC market"
+        );
     }
 
     /// What `scripts/testnet/run-bot.sh` does to the environment it hands

@@ -2524,6 +2524,8 @@ mod tests {
             supported_bid: vec!["*".to_string()],
             supported_lot: vec!["*".to_string()],
             profits: Vec::new(),
+            name: None,
+            seed_file: None,
         }
     }
 

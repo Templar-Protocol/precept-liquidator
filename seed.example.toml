@@ -13,6 +13,10 @@
 # seed for it between the brackets.
 "CDOU4OEOBWACSNAH7T72IAR4JXJDNS4ZFVHT7TWILVKVBOR3DZT3VSK2" = []
 
+# Precept - USPC/USDC. Empty until borrowers are known. A pool the analytics
+# API omits can also point its own seed_file at a file of this shape.
+"CAQUAPB65UWMBBXGLANN7PCJ5XI6W2RKNMP6EAD3BIWD2RYEU6G755NZ" = []
+
 # Precept - deJAAA/USDC, and one of its borrowers. A pool the bot is not
 # configured to follow is ignored here, so this entry seeds nothing unless
 # the pools file names that market too.
