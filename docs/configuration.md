@@ -185,7 +185,7 @@ which waits for the ledger the bid is gone) or `earliest-profitable`
 | `FULL_SCAN_LEDGERS` | `1200` | How often the full scan reports the least healthy borrowers, in ledgers. At least 1. |
 | `SCAN_HF_THRESHOLD` | `1.2` | The health factor the full scan reports below (strictly). Must sit strictly above `LIQ_HF_THRESHOLD` (see below). |
 | `LIQ_HF_THRESHOLD` | `0.998` | The health factor at or below which a borrower is liquidatable. Below the contract's own strict threshold of `1.0` on purpose, to absorb rounding and the interest accrued between planning and execution. |
-| `SEED_URL` | `https://api.precept.templarfi.org` | The analytics API the tracker seeds its initial tracked-user set from — Precept's public one by default, which lists mainnet markets only, refreshed hourly. An empty value disables it, leaving `SEED_FILE` (if set) as the only seed source. |
+| `SEED_URL` | `https://api.precept.templarfi.org` | The analytics API the tracker seeds its initial tracked-user set from — Precept's public one by default, which lists mainnet markets only, refreshed hourly. An empty value disables it, leaving `SEED_FILE` and any pool's `seed_file` (if set) as the seed sources. |
 | `SEED_HF_MAX` | `10` | Only accounts at or below this health factor are seeded. |
 | `SEED_FILE` | unset | Path to a static file of pool-to-account lists; supplements or substitutes `SEED_URL`. |
 

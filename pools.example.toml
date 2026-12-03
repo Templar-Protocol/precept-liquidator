@@ -8,7 +8,9 @@
 # as the primary asset: the collateral the bot accumulates from fills and
 # keeps a floor of. USPC/USDC is the second. Precept's deployed markets and
 # their addresses are recorded in Templar-Protocol/precept's
-# registry/mainnet.jsonl.
+# registry/mainnet.jsonl. Each Precept mainnet market has its own backstop,
+# so watching both in one process requires ALERT_ONLY=true (a trading/filling
+# bot requires every configured pool to share one backstop).
 
 [[pools]]
 # The pool contract: Precept - XLM/USDC.

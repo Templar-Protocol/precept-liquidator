@@ -45,7 +45,9 @@ use crate::chain::xdr::{AuctionType, FillPercent};
 use crate::chain::{ChainError, TxHash, TxOutcome};
 use crate::ledger::LedgerTick;
 use crate::math::liquidation::{plan_liquidation, position_values, LiquidationPlan};
-use crate::math::{div_floor, mul_ceil, mul_floor, MathError, OraclePrices, Reserve, SCALAR_7};
+use crate::math::{
+    div_floor, mul_ceil, mul_floor, MathError, OraclePrices, PositionData, Reserve, SCALAR_7,
+};
 use crate::notifier::{
     position_eligible_message, Delivery, EligiblePosition, Holding, Notification, NotificationKind,
     Notifier, Severity,
@@ -475,6 +477,24 @@ impl PriceWatch {
     }
 }
 
+/// Maximum number of dropped eligibility alerts kept for retry between ticks.
+/// Absorbs a burst above `NOTIFY_IN_FLIGHT` while bounding memory if the
+/// delivery channel stays unavailable (the notifier already logs every drop).
+const MAX_PENDING_ALERTS: usize = 64;
+
+/// Result of valuing one borrower's position against the liquidation threshold,
+/// shared by eligibility alerts and `decide_one` so neither duplicates the
+/// other's bad-debt or health-factor logic.
+enum PositionAssessment {
+    NoLiabilities,
+    Healthy,
+    BadDebt,
+    Underwater {
+        health_factor: i128,
+        data: PositionData,
+    },
+}
+
 /// Decides who is liquidatable, against one store and one chain client, and
 /// acts on that decision through one signer's simulation.
 #[derive(Debug, Clone)]
@@ -498,10 +518,11 @@ pub struct Auctioneer<'a> {
     /// itself stays the notification's dedup key.
     pool_names: BTreeMap<String, String>,
     /// Eligibility alerts [`Notifier::notify`] answered [`Delivery::Dropped`]
-    /// for. Retried on a later tick, when a permit is free. The recheck
-    /// flag is not kept for this: clearing it is what stops `act` from
-    /// running again, and a dropped alert must not cause a second creation.
-    pending_alerts: Arc<Mutex<Vec<Notification>>>,
+    /// for, keyed by `(pool, account)` and bounded by `MAX_PENDING_ALERTS`.
+    /// Retried on a later tick once a permit is free. The recheck flag is not
+    /// kept for this: clearing it is what stops `act` from running again, and
+    /// a dropped alert must not cause a second creation.
+    pending_alerts: Arc<Mutex<BTreeMap<(String, String), Notification>>>,
 }
 
 fn eligible_position(
@@ -616,7 +637,7 @@ impl<'a> Auctioneer<'a> {
             notifier: None,
             network_passphrase: String::new(),
             pool_names: BTreeMap::new(),
-            pending_alerts: Arc::new(Mutex::new(Vec::new())),
+            pending_alerts: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -626,6 +647,10 @@ impl<'a> Auctioneer<'a> {
     /// send of one that landed. Called once per tick, before any new
     /// decision: a permit frees when the earlier send finishes, which is
     /// between ticks, not inside the batch that filled them.
+    ///
+    /// Stops on the first [`Delivery::Dropped`] in a tick: every permit is
+    /// still occupied, so probing the remaining entries would only emit
+    /// repeated drop warnings until the channel drains.
     pub(crate) fn retry_dropped_alerts(&self) {
         let Some(notifier) = &self.notifier else {
             return;
@@ -637,17 +662,22 @@ impl<'a> Auctioneer<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *queued)
         };
-        let mut still_dropped = Vec::new();
-        for notification in pending {
+        let mut iter = pending.into_iter();
+        while let Some((key, notification)) = iter.next() {
             if notifier.notify(notification.clone()) == Delivery::Dropped {
-                still_dropped.push(notification);
+                let mut queued = self
+                    .pending_alerts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queued.entry(key).or_insert(notification);
+                for (rest_key, rest_note) in iter {
+                    if queued.len() >= MAX_PENDING_ALERTS {
+                        break;
+                    }
+                    queued.entry(rest_key).or_insert(rest_note);
+                }
+                break;
             }
-        }
-        if !still_dropped.is_empty() {
-            self.pending_alerts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(still_dropped);
         }
     }
 
@@ -723,12 +753,13 @@ impl<'a> Auctioneer<'a> {
 
         for i in pending {
             let user = &users[i];
+            let assessment = self.assess_position(&user.account, &snapshot, &reserves, valued_at);
             // Independent of `decide_one`'s skip reasons: an open auction
             // or a plan that does not close the excess is still a position
             // at or below the threshold, and that is what the alert names.
-            self.observe_eligibility(pool, &user.account, &snapshot, &reserves, valued_at);
+            self.observe_eligibility(pool, &user.account, &snapshot, &reserves, &assessment);
             match self
-                .decide_one(pool, &user.account, &snapshot, &reserves, valued_at)
+                .decide_one(pool, &user.account, &snapshot, &reserves, assessment)
                 .await
             {
                 Ok(decision) => decisions[i] = Some((user.account.clone(), decision)),
@@ -747,38 +778,37 @@ impl<'a> Auctioneer<'a> {
     }
 
     /// Notifies when `account` is at or below
-    /// [`AuctioneerConfig::liquidation_health_factor`], the same `>` test
-    /// `decide_one` uses for `SkipReason::Healthy`. A position with
-    /// liabilities and no positive collateral is bad debt and is reported
-    /// at a health factor of zero, without reading a price.
+    /// [`AuctioneerConfig::liquidation_health_factor`] or in bad debt, using
+    /// the [`PositionAssessment`] already computed for `decide_one`.
     ///
     /// Does nothing when [`Auctioneer::with_alerts`] was not called. A
-    /// failure here is logged and swallowed: an alert must not change the
-    /// decision or fail the batch.
+    /// healthy borrower clears any stale entry waiting in `pending_alerts`.
+    /// An assessment failure is left to `decide`'s own warning so the same
+    /// borrower is not logged twice.
     fn observe_eligibility(
         &self,
         pool: &str,
         account: &str,
         snapshot: &PoolSnapshot,
         reserves: &BTreeMap<u32, Reserve>,
-        valued_at: u64,
+        assessment: &Result<PositionAssessment, AuctioneerError>,
     ) {
         let Some(notifier) = &self.notifier else {
             return;
         };
-        let position = match self.eligibility(account, snapshot, reserves, valued_at) {
-            Ok(Some(position)) => position,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(
-                    pool,
-                    account,
-                    %error,
-                    "could not judge this borrower for an eligibility alert"
-                );
+        let health_factor = match assessment {
+            Ok(PositionAssessment::BadDebt) => 0,
+            Ok(PositionAssessment::Underwater { health_factor, .. }) => *health_factor,
+            Ok(PositionAssessment::Healthy | PositionAssessment::NoLiabilities) => {
+                self.pending_alerts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&(pool.to_string(), account.to_string()));
                 return;
             }
+            Err(_) => return,
         };
+        let position = eligible_position(health_factor, snapshot, reserves, account);
         tracing::info!(
             pool,
             account,
@@ -798,54 +828,94 @@ impl<'a> Auctioneer<'a> {
             ),
         };
         // A drop is not a delivery. The notifier logs it and rolls the
-        // dedup entry back; this keeps the notification for the next tick
+        // dedup entry back; this keeps the latest notification per
+        // `(pool, account)` up to `MAX_PENDING_ALERTS` for a later tick
         // rather than treating the recheck flag as the retry, which would
         // run `act` a second time.
         if notifier.notify(notification.clone()) == Delivery::Dropped {
-            self.pending_alerts
+            let key = (pool.to_string(), account.to_string());
+            let mut queued = self
+                .pending_alerts
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(notification);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queued.contains_key(&key) || queued.len() < MAX_PENDING_ALERTS {
+                queued.insert(key, notification);
+            } else {
+                tracing::warn!(
+                    pool,
+                    account,
+                    cap = MAX_PENDING_ALERTS,
+                    "dropped eligibility alert retry buffer is full; relying on log fallback"
+                );
+            }
         }
     }
 
-    /// `Some` when the position is eligible. `Ok(None)` when it is healthy
-    /// or holds no liabilities.
-    fn eligibility(
+    /// Values `account` against `snapshot` and `reserves` at `valued_at`,
+    /// once per borrower for both eligibility alerts and [`Self::decide_one`].
+    fn assess_position(
         &self,
         account: &str,
         snapshot: &PoolSnapshot,
         reserves: &BTreeMap<u32, Reserve>,
         valued_at: u64,
-    ) -> Result<Option<EligiblePosition>, AuctioneerError> {
+    ) -> Result<PositionAssessment, AuctioneerError> {
+        // Guardian L-01 (Precept `pool/src/pool/bad_debt.rs:60-74`): the
+        // contract's default path reads no price for a borrower whose every
+        // collateral entry is zero, so neither does this decision. Without
+        // this check, a debt in a reserve the oracle cannot price would make
+        // the borrower undecidable here while `bad_debt(user)` succeeds.
         if let Some(positions) = snapshot.positions.get(account) {
             if !positions.liabilities.is_empty()
                 && !positions.collateral.values().any(|b_tokens| *b_tokens > 0)
             {
+                // No price is needed, but every liability must still name a
+                // reserve the snapshot holds: one it does not is an incomplete
+                // view, and keeping it a per-borrower `MissingReserve` leaves
+                // the borrower undecided (its flag moved forward) rather than
+                // proposed for `bad_debt`.
                 for index in positions.liabilities.keys() {
                     if !reserves.contains_key(index) {
                         return Err(MathError::MissingReserve(*index).into());
                     }
                 }
-                return Ok(Some(eligible_position(0, snapshot, reserves, account)));
+                return Ok(PositionAssessment::BadDebt);
             }
         }
         let Some(data) = snapshot.position_data(account, valued_at)? else {
-            return Ok(None);
+            return Ok(PositionAssessment::NoLiabilities);
         };
+        // The priced half of the contract's own gate, read the same way it
+        // reads it: `check_and_handle_user_bad_debt` returns early unless
+        // the borrower has liabilities *and* `collateral_raw == 0`
+        // (`pool/src/pool/bad_debt.rs:60-74`). A borrower with liabilities
+        // who reaches this line holds a collateral entry above zero, since
+        // the check above has already settled every other case without a
+        // price. `collateral_base` is c-factor weighted, so a borrower
+        // holding a zero-factor reserve has `collateral_base == 0` with
+        // collateral still there, and proposing `bad_debt` for it costs a
+        // simulation and a flag for an answer that is always 1200.
         if data.liability_base > 0 && data.collateral_raw == 0 {
-            return Ok(Some(eligible_position(0, snapshot, reserves, account)));
+            return Ok(PositionAssessment::BadDebt);
         }
+        // `health_factor` is `None` only when there are no liabilities. A
+        // positions entry can be non-empty on collateral or plain supply
+        // alone, which the check above does not catch, so this is a second,
+        // real path to the same answer rather than an unreachable guard.
         let Some(health) = data.health_factor()? else {
-            return Ok(None);
+            return Ok(PositionAssessment::NoLiabilities);
         };
+        // Normalised to 7 decimals exactly as the tracker normalises the
+        // value it stores, so the two are comparable against one threshold
+        // regardless of the oracle's own decimals.
         let normalized = mul_floor(health, SCALAR_7, data.scalar)?;
         if normalized > self.config.liquidation_health_factor {
-            return Ok(None);
+            return Ok(PositionAssessment::Healthy);
         }
-        Ok(Some(eligible_position(
-            normalized, snapshot, reserves, account,
-        )))
+        Ok(PositionAssessment::Underwater {
+            health_factor: normalized,
+            data,
+        })
     }
 
     /// Whether `account` needs no decision at all: the pool contract's own
@@ -866,18 +936,18 @@ impl<'a> Auctioneer<'a> {
         account == pool || self.config.own_addresses.contains(account)
     }
 
-    /// One borrower's decision against an already-read `snapshot` and its
-    /// already-accrued `reserves`, both at `valued_at` — the one instant
-    /// [`PoolSnapshot::valued_at`] chose for the whole batch, which the
-    /// position values and the health factor must share. The six steps are the module's
-    /// whole policy; see the module doc for why each exists.
+    /// One borrower's decision against an already-read `snapshot`, its
+    /// already-accrued `reserves`, and its already-computed `assessment` at
+    /// the one instant [`PoolSnapshot::valued_at`] chose for the whole batch.
+    /// The six steps are the module's whole policy; see the module doc for
+    /// why each exists.
     async fn decide_one(
         &self,
         pool: &str,
         account: &str,
         snapshot: &PoolSnapshot,
         reserves: &BTreeMap<u32, Reserve>,
-        valued_at: u64,
+        assessment: Result<PositionAssessment, AuctioneerError>,
     ) -> Result<Decision, AuctioneerError> {
         // See `is_own_account`'s doc: `decide` already filters this case
         // out before any chain read, but the guard stays here too, as the
@@ -896,59 +966,14 @@ impl<'a> Auctioneer<'a> {
         {
             return Ok(Decision::Skip(SkipReason::AuctionOpen));
         }
-        // Guardian L-01 (Precept `pool/src/pool/bad_debt.rs:60-74`): the
-        // contract's default path reads no price for a borrower whose every
-        // collateral entry is zero, so neither does this decision. Without
-        // this check, a debt in a reserve the oracle cannot price would make
-        // the borrower undecidable here while `bad_debt(user)` succeeds.
-        if let Some(positions) = snapshot.positions.get(account) {
-            if !positions.liabilities.is_empty()
-                && !positions.collateral.values().any(|b_tokens| *b_tokens > 0)
-            {
-                // No price is needed, but every liability must still name a
-                // reserve the snapshot holds: one it does not is an incomplete
-                // view, and keeping it a per-borrower `MissingReserve` leaves
-                // the borrower undecided (its flag moved forward) rather than
-                // proposed for `bad_debt`.
-                for index in positions.liabilities.keys() {
-                    if !reserves.contains_key(index) {
-                        return Err(MathError::MissingReserve(*index).into());
-                    }
-                }
-                return Ok(Decision::BadDebt);
+        let data = match assessment? {
+            PositionAssessment::NoLiabilities => {
+                return Ok(Decision::Skip(SkipReason::NoLiabilities))
             }
-        }
-        let Some(data) = snapshot.position_data(account, valued_at)? else {
-            return Ok(Decision::Skip(SkipReason::NoLiabilities));
+            PositionAssessment::Healthy => return Ok(Decision::Skip(SkipReason::Healthy)),
+            PositionAssessment::BadDebt => return Ok(Decision::BadDebt),
+            PositionAssessment::Underwater { data, .. } => data,
         };
-        // The priced half of the contract's own gate, read the same way it
-        // reads it: `check_and_handle_user_bad_debt` returns early unless
-        // the borrower has liabilities *and* `collateral_raw == 0`
-        // (`pool/src/pool/bad_debt.rs:60-74`). A borrower with liabilities
-        // who reaches this line holds a collateral entry above zero, since
-        // the check above has already settled every other case without a
-        // price. `collateral_base`
-        // is c-factor weighted, so a borrower holding a zero-factor reserve
-        // has `collateral_base == 0` with collateral still there, and
-        // proposing `bad_debt` for it costs a simulation and a flag for
-        // an answer that is always 1200.
-        if data.liability_base > 0 && data.collateral_raw == 0 {
-            return Ok(Decision::BadDebt);
-        }
-        // `health_factor` is `None` only when there are no liabilities. A
-        // positions entry can be non-empty on collateral or plain supply
-        // alone, which step 3 above does not catch, so this is a second,
-        // real path to the same answer rather than an unreachable guard.
-        let Some(health) = data.health_factor()? else {
-            return Ok(Decision::Skip(SkipReason::NoLiabilities));
-        };
-        // Normalised to 7 decimals exactly as the tracker normalises the
-        // value it stores, so the two are comparable against one threshold
-        // regardless of the oracle's own decimals.
-        let normalized = mul_floor(health, SCALAR_7, data.scalar)?;
-        if normalized > self.config.liquidation_health_factor {
-            return Ok(Decision::Skip(SkipReason::Healthy));
-        }
         // `position_data` already proved this account holds a positions
         // entry; this is the same lookup, kept fallible rather than
         // unwrapped.
@@ -2135,6 +2160,23 @@ mod tests {
             .decide(POOL, &[tracked_user(USER_ONE)], tick)
             .await
             .expect("decide");
+        // A second pass while every permit is still held replaces the
+        // pending entry rather than growing the retry buffer.
+        harness::script_snapshot(&rpc, &[USER_ONE]);
+        auctioneer
+            .decide(POOL, &[tracked_user(USER_ONE)], tick)
+            .await
+            .expect("decide again while saturated");
+        auctioneer.retry_dropped_alerts();
+        assert_eq!(
+            auctioneer
+                .pending_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1,
+            "repeated drops for one borrower keep one pending entry"
+        );
         assert!(
             hold.sent
                 .lock()
@@ -2149,6 +2191,14 @@ mod tests {
         assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
         auctioneer.retry_dropped_alerts();
         assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        assert!(
+            auctioneer
+                .pending_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "retried alert is cleared once queued"
+        );
         let sent = hold
             .sent
             .lock()

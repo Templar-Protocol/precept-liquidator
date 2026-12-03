@@ -229,7 +229,8 @@ fn push_holdings(text: &mut String, label: &str, holdings: &[Holding], oracle_de
     }
 }
 
-/// A stellar.expert account link for the two public networks. Any other
+/// A stellar.expert link for the two public networks (contract page for `C…`
+/// Soroban contract borrowers, account page for `G…` accounts). Any other
 /// passphrase — the sandbox's standalone network included — gets none:
 /// a public explorer has no page for that account.
 fn expert_account_link(passphrase: &str, account: &str) -> Option<String> {
@@ -240,8 +241,13 @@ fn expert_account_link(passphrase: &str, account: &str) -> Option<String> {
     } else {
         return None;
     };
+    let kind = if account.starts_with('C') {
+        "contract"
+    } else {
+        "account"
+    };
     Some(format!(
-        "https://stellar.expert/explorer/{network}/account/{account}"
+        "https://stellar.expert/explorer/{network}/{kind}/{account}"
     ))
 }
 
@@ -1005,6 +1011,17 @@ mod tests {
         assert!(
             unnamed.contains("https://stellar.expert/explorer/testnet/account/"),
             "{unnamed}"
+        );
+
+        let contract = position_eligible_message(
+            None,
+            "CCONTRACTBORROWER",
+            &position,
+            NetworkName::Mainnet.passphrase(),
+        );
+        assert!(
+            contract.contains("https://stellar.expert/explorer/public/contract/CCONTRACTBORROWER"),
+            "{contract}"
         );
 
         let sandbox = position_eligible_message(

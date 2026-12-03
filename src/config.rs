@@ -539,7 +539,7 @@ pub struct ServiceConfig {
     pub dry_run: bool,
     /// Watch for liquidatable positions and alert, and never start the
     /// auctioneer, the filler or a submission queue. Requires `dry_run`
-    /// and refuses either signing key. See [`refuse_alert_only`].
+    /// and refuses either signing key. See `refuse_alert_only`.
     pub alert_only: bool,
     /// How often the poller asks for chain head.
     pub poll_interval: std::time::Duration,
@@ -641,10 +641,11 @@ pub struct Args {
     /// and do not start the auctioneer, the filler, unwind, or any
     /// submission queue.
     ///
-    /// Requires `DRY_RUN=true`. A configured `FILLER_SECRET_KEY` or
-    /// `AUCTIONEER_SECRET_KEY` is a startup error: alert-only never signs,
-    /// and a key left set is refused rather than ignored. The parser is
-    /// the same strict `true`/`false` as `DRY_RUN`.
+    /// Requires `DRY_RUN=true`. A non-empty `FILLER_SECRET_KEY` or
+    /// `AUCTIONEER_SECRET_KEY` is a startup error (an empty value counts as
+    /// unset, matching `main`): alert-only never signs, and a configured key
+    /// is refused rather than ignored. The parser is the same strict
+    /// `true`/`false` as `DRY_RUN`.
     #[arg(
         long,
         env = "ALERT_ONLY",
