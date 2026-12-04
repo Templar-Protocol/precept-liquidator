@@ -247,6 +247,10 @@ impl NotificationChannel for TelegramChannel {
         "telegram"
     }
 
+    fn destination(&self) -> String {
+        format!("telegram:{}", self.chat_id)
+    }
+
     fn send<'a>(
         &'a self,
         notification: &'a Notification,

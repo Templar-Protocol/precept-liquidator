@@ -206,9 +206,13 @@ tracked position, send the alerts and exit `0`. A failure exits
 non-zero. It does not serve HTTP and does not start the auctioneer, the
 filler, unwind or a submission queue. It requires `ALERT_ONLY=true`.
 Cooldowns live in Postgres, so they hold across runs. The process also
-takes a Postgres advisory lock; with the job's parallelism at 1, a run
-that overruns the five-minute schedule is skipped rather than
-double-alerting.
+takes a Postgres advisory lock, so an overlapping execution exits `2`
+without alerting. Set `--parallelism 1` as well; parallelism limits
+tasks within one execution rather than across scheduled executions, and
+Cloud Run's default `--max-retries` (3) may still run a full scan once
+the first pass finishes (persisted cooldowns keep it from repeating
+alerts still inside their window; pass `--max-retries 0` if a late scan
+is unacceptable, noting that also disables retries on scan failures).
 
 ```bash
 gcloud run jobs deploy precept-liquidator-scan \

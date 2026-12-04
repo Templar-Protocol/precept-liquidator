@@ -170,8 +170,13 @@ not repeat an alert that is still inside
 
 The process holds a Postgres advisory lock for the pass. A second
 execution exits `2` without alerting. Set the job's parallelism to 1 as
-well: a catch-up that overruns the schedule is skipped rather than
-double-alerting.
+well. Parallelism limits tasks within one execution; it does not stop a
+second scheduled execution. Cloud Run retries a failed task by default
+(`--max-retries` defaults to 3), so a retry that starts after the first
+pass finishes runs a full scan; cooldowns stored in Postgres keep it
+from repeating successful alerts still inside their window. Pass
+`--max-retries 0` if a late scan is unacceptable (this also disables
+retries after real scan failures).
 
 ```bash
 gcloud run jobs deploy precept-liquidator-scan \

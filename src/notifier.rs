@@ -378,6 +378,14 @@ pub trait NotificationChannel: Send + Sync {
     /// The channel's name, for logs and [`Notifier`]'s `Debug`.
     fn name(&self) -> &'static str;
 
+    /// Stable, non-secret identifier for this delivery destination. Persisted
+    /// cooldowns are scoped by this value so switching from log-only to
+    /// Telegram (or changing chat ID) does not suppress alerts for the new
+    /// destination.
+    fn destination(&self) -> String {
+        self.name().to_string()
+    }
+
     /// Deliver one notification. A failure is this channel's alone to
     /// report: it never affects trading (spec §8), so the notifier only
     /// logs it, rolls back the dedup entry it optimistically inserted, and
@@ -496,6 +504,9 @@ struct Inner {
     /// Deliveries rejected by the configured channel. Read by one-shot runs
     /// after [`Notifier::drain`] so a failed send does not exit `0`.
     failed_deliveries: AtomicU64,
+    /// Cooldown persistence writes that failed after delivery succeeded.
+    /// Read by one-shot runs separately from channel delivery failures.
+    failed_cooldown_writes: AtomicU64,
 }
 
 impl Inner {
@@ -558,6 +569,7 @@ impl Notifier {
                 metrics: None,
                 cooldowns: None,
                 failed_deliveries: AtomicU64::new(0),
+                failed_cooldown_writes: AtomicU64::new(0),
             }),
         }
     }
@@ -581,8 +593,9 @@ impl Notifier {
     }
 
     /// Loads cooldown rows newer than this notifier's cooldown into the
-    /// in-memory dedup map, so a process that just started suppresses a
-    /// notification the previous one already delivered.
+    /// in-memory dedup map, scoped to this channel's destination, so a
+    /// process that just started suppresses a notification already delivered
+    /// to the same destination without silencing a newly configured one.
     ///
     /// # Errors
     ///
@@ -590,6 +603,7 @@ impl Notifier {
     /// without knowing what was already sent would repeat every position.
     pub async fn restore_cooldowns(&self, store: &Store) -> Result<(), StoreError> {
         let rows = store.notification_cooldowns().await?;
+        let prefix = format!("{}:", self.inner.channel.destination());
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -602,7 +616,10 @@ impl Notifier {
             sent_at,
         } in rows
         {
-            let Some(kind) = NotificationKind::from_label(&kind) else {
+            let Some(label) = kind.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(kind) = NotificationKind::from_label(label) else {
                 continue;
             };
             let sent = u64::try_from(sent_at).unwrap_or(0);
@@ -745,20 +762,30 @@ impl Notifier {
                 inner.record(notification.kind, DeliveryLabel::Failed);
             } else if let Some(store) = &inner.cooldowns {
                 let account = notification.account.clone().unwrap_or_default();
+                let scoped_kind = format!(
+                    "{}:{}",
+                    inner.channel.destination(),
+                    notification.kind.as_str()
+                );
                 let sent_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
                 let sent_at = i64::try_from(sent_at).unwrap_or(i64::MAX);
-                if let Err(error) = store
-                    .remember_notification(
-                        &notification.pool,
-                        &account,
-                        notification.kind.as_str(),
-                        sent_at,
-                    )
-                    .await
-                {
+                let mut saved = Ok(());
+                for attempt in 0..2 {
+                    saved = store
+                        .remember_notification(&notification.pool, &account, &scoped_kind, sent_at)
+                        .await;
+                    if saved.is_ok() {
+                        break;
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                if let Err(error) = saved {
+                    inner.failed_cooldown_writes.fetch_add(1, Ordering::Release);
                     tracing::warn!(
                         %error,
                         kind = notification.kind.as_str(),
@@ -776,6 +803,12 @@ impl Notifier {
     #[must_use]
     pub fn failed_deliveries(&self) -> u64 {
         self.inner.failed_deliveries.load(Ordering::Acquire)
+    }
+
+    /// How many cooldown persistence writes failed after delivery succeeded.
+    #[must_use]
+    pub fn failed_cooldown_writes(&self) -> u64 {
+        self.inner.failed_cooldown_writes.load(Ordering::Acquire)
     }
 
     /// How many deliveries are in flight: spawned and not yet finished.
@@ -1322,8 +1355,9 @@ mod tests {
         assert!(text.contains("1.01"), "{text}");
     }
 
-    /// A cooldown written by one process suppresses that kind in the next,
-    /// and leaves the other kind free to send.
+    /// A cooldown written by one process suppresses that kind in the next
+    /// for the same destination, leaves the other kind free to send, and
+    /// does not suppress a different delivery destination.
     #[sqlx::test(migrations = "./migrations")]
     async fn a_persisted_cooldown_holds_across_notifiers(db: sqlx::PgPool) -> sqlx::Result<()> {
         let store = Store::from_pool(db);
@@ -1343,19 +1377,31 @@ mod tests {
         );
         assert!(notifier.drain(Duration::from_secs(2)).await);
 
-        let again = Notifier::new(Box::new(LogChannel), Duration::from_hours(24));
-        again.restore_cooldowns(&store).await.expect("restore");
+        let same_dest = Notifier::new(
+            Box::new(Arc::new(RecordingChannel::new(false))),
+            Duration::from_hours(24),
+        );
+        same_dest.restore_cooldowns(&store).await.expect("restore");
         assert_eq!(
-            again.notify(note(NotificationKind::PositionApproaching)),
+            same_dest.notify(note(NotificationKind::PositionApproaching)),
             Delivery::Deduplicated,
             "the previous run's approaching alert is still inside the cooldown"
         );
         assert_eq!(
-            again.notify(note(NotificationKind::PositionEligible)),
+            same_dest.notify(note(NotificationKind::PositionEligible)),
             Delivery::Queued,
             "the liquidatable kind has its own cooldown"
         );
-        assert!(again.drain(Duration::from_secs(2)).await);
+        assert!(same_dest.drain(Duration::from_secs(2)).await);
+
+        let other_dest = Notifier::new(Box::new(LogChannel), Duration::from_hours(24));
+        other_dest.restore_cooldowns(&store).await.expect("restore");
+        assert_eq!(
+            other_dest.notify(note(NotificationKind::PositionApproaching)),
+            Delivery::Queued,
+            "a cooldown for one destination must not silence a different destination"
+        );
+        assert!(other_dest.drain(Duration::from_secs(2)).await);
         Ok(())
     }
 }

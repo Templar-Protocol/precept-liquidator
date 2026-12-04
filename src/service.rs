@@ -3419,6 +3419,12 @@ async fn finish_scan_notifications(
             "scan-once had {failed} failed notification delivery(s)"
         )));
     }
+    let failed_writes = notifier.failed_cooldown_writes();
+    if failed_writes > 0 {
+        return Err(LiquidatorError::Config(format!(
+            "scan-once failed to persist {failed_writes} notification cooldown(s)"
+        )));
+    }
     Ok(())
 }
 
@@ -3627,6 +3633,22 @@ async fn drive_poll(
                 let Some(message) = message else {
                     return Err(LiquidatorError::Ledger(crate::ledger::LedgerError::Closed));
                 };
+                // Free notifier permits before handling another catch-up
+                // message when all permits are busy (or before acknowledging a
+                // `Tick`), so catch-up alarms (`StockWasmDetected`,
+                // `EventGap`, `ReserveUnpriced`) are never silently dropped
+                // behind a committed cursor.
+                let saturated =
+                    instruments.notifier.in_flight() >= crate::notifier::NOTIFY_IN_FLIGHT;
+                let flushing_tick = matches!(message, PollerMessage::Tick { .. })
+                    && instruments.notifier.in_flight() > 0;
+                if (saturated || flushing_tick)
+                    && !instruments.notifier.drain(SCAN_ONCE_DRAIN_BUDGET).await
+                {
+                    return Err(LiquidatorError::Config(format!(
+                        "scan-once timed out draining catch-up notifications for {pool}"
+                    )));
+                }
                 handle_message(
                     tracker,
                     seed_sources,
