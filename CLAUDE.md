@@ -1176,8 +1176,9 @@ Status above for what remains.
   key-count ceiling and nothing skips a pool for holding too many
   auctions. What a longer key list costs instead: every batch must report
   the same `latestLedger`, or the read is refused whole as
-  `ChainError::LedgerMoved` (`src/chain/pool.rs:304-334`) and
-  `PoolReader::snapshot` retries up to `SNAPSHOT_ATTEMPTS` (3) times. This
+  `ChainError::LedgerMoved` (`src/chain/pool.rs`) and
+  `PoolReader::snapshot` retries up to `SNAPSHOT_ATTEMPTS` (5) times,
+  pausing briefly between attempts. This
   is pre-existing and applies to any snapshot, not only a wide one — but
   `Filler::tick`'s snapshot key list now spans the filler's own account
   *and* every live auction's borrower (`math::setoff::project_default`

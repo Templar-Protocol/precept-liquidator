@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `PoolReader::snapshot` retries `ChainError::LedgerMoved` up to five
+  times, pausing briefly between attempts and re-reading at the ledger
+  the chain is on now. Each retry is logged at debug; the warning is
+  only when every attempt still straddled a close. The same read serves
+  the trading loop and `RUN_MODE=scan-once`. Any other chain error is
+  returned on the first attempt.
+
 ### Added
 
 - `position_approaching` when a borrower's health factor is above

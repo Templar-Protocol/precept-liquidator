@@ -207,7 +207,14 @@ pub struct PoolReader<'a> {
 
 /// How many attempts `snapshot` makes; a moved ledger is retried until the
 /// last.
-pub(crate) const SNAPSHOT_ATTEMPTS: usize = 3;
+pub(crate) const SNAPSHOT_ATTEMPTS: usize = 5;
+
+/// Pause between snapshot attempts after [`ChainError::LedgerMoved`].
+///
+/// Short on purpose: the next attempt should land in the ledger that just
+/// closed, not wait out another close. Only that error waits; every other
+/// failure returns on the attempt that produced it.
+const SNAPSHOT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn same_ledger(expected: u32, actual: u32) -> Result<(), ChainError> {
     if expected == actual {
@@ -309,8 +316,12 @@ impl<'a> PoolReader<'a> {
     /// full reserve and position read, then one oracle simulation per
     /// asset, and every one of those must describe the same ledger. A
     /// ledger can close in between, so a `ChainError::LedgerMoved` is
-    /// retried across up to `SNAPSHOT_ATTEMPTS` attempts — two retries after
-    /// the first try — before it is returned to the caller. A caller that
+    /// retried across up to `SNAPSHOT_ATTEMPTS` attempts — four retries
+    /// after the first try — pausing briefly between them and re-reading
+    /// from the ledger the chain is on now. Each retry is logged at debug.
+    /// The warning is only when every attempt still straddled a close, and
+    /// that error is what the caller receives. Any other error returns on
+    /// the attempt that produced it. A caller that
     /// still receives `LedgerMoved` after that should try again on the next
     /// tick rather than treat the snapshot as valid — averaging fields from
     /// two different ledgers is exactly the failure mode this refusal
@@ -319,7 +330,17 @@ impl<'a> PoolReader<'a> {
         let mut attempt = 1;
         loop {
             match self.snapshot_once(users).await {
-                Err(ChainError::LedgerMoved { first, second }) if attempt < SNAPSHOT_ATTEMPTS => {
+                Err(error @ ChainError::LedgerMoved { first, second }) => {
+                    if attempt >= SNAPSHOT_ATTEMPTS {
+                        tracing::warn!(
+                            pool = self.pool,
+                            first,
+                            second,
+                            attempts = SNAPSHOT_ATTEMPTS,
+                            "the ledger moved between reads on every snapshot attempt"
+                        );
+                        return Err(error);
+                    }
                     tracing::debug!(
                         pool = self.pool,
                         first,
@@ -328,6 +349,7 @@ impl<'a> PoolReader<'a> {
                         "the ledger moved between reads; retrying the snapshot"
                     );
                     attempt += 1;
+                    tokio::time::sleep(SNAPSHOT_RETRY_BACKOFF).await;
                 }
                 other => return other,
             }
@@ -704,11 +726,11 @@ mod tests {
         let fixture = mainnet_fixed_v2();
         let ledger = u32::try_from(fixture["ledger"].as_u64().unwrap()).unwrap();
         let rpc = ScriptedRpc::start().await;
-        // Three attempts, each one a moved ledger: snapshot retries twice
-        // and gives up on the third.
-        script_fixture(&rpc, &fixture, ledger + 1);
-        script_fixture(&rpc, &fixture, ledger + 1);
-        script_fixture(&rpc, &fixture, ledger + 1);
+        // Every attempt is a moved ledger: snapshot retries until the last
+        // and returns the refusal. Each retry waits `SNAPSHOT_RETRY_BACKOFF`.
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            script_fixture_reads(&rpc, &fixture, ledger + 1);
+        }
         let client = RpcClient::new(&rpc.url(), None).unwrap();
         let error = PoolReader::new(&client, POOL)
             .snapshot(&[USER])
@@ -717,11 +739,16 @@ mod tests {
         assert!(matches!(error, ChainError::LedgerMoved { .. }), "{error:?}");
         assert_eq!(
             rpc.calls("getLedgerEntries").len(),
-            6,
-            "three attempts of a shape read and a full read each"
+            SNAPSHOT_ATTEMPTS * 2,
+            "each attempt is a shape read and a full read"
         );
+        assert_eq!(rpc.remaining(), 0);
     }
 
+    /// The ledger moves once, between the shape read and the entry read,
+    /// then the next attempt is one ledger all the way through. The retry
+    /// re-reads at that ledger and returns it. An RPC error is a different
+    /// test: only `LedgerMoved` is retried.
     #[tokio::test]
     async fn a_snapshot_retries_a_moved_ledger_once_and_succeeds() {
         let fixture = mainnet_fixed_v2();
@@ -741,6 +768,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snapshot.ledger, ledger);
+        assert_eq!(rpc.remaining(), 0);
+        assert_eq!(
+            rpc.calls("getLedgerEntries").len(),
+            4,
+            "one moved attempt, then one consistent shape read and full read"
+        );
+    }
+
+    /// A transport failure is returned on the first attempt. Retrying it
+    /// would spend `SNAPSHOT_ATTEMPTS` reads on an RPC that is down, which
+    /// the poller's own backoff already covers.
+    #[tokio::test]
+    async fn a_snapshot_does_not_retry_an_http_error() {
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect_http("getLedgerEntries", 503);
+        let client = RpcClient::new(&rpc.url(), None).unwrap();
+        let error = PoolReader::new(&client, POOL)
+            .snapshot(&[USER])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ChainError::Http(503)), "{error:?}");
+        assert_eq!(rpc.calls("getLedgerEntries").len(), 1);
         assert_eq!(rpc.remaining(), 0);
     }
 
