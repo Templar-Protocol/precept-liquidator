@@ -777,8 +777,16 @@ fn build_notifier(
     config: &ServiceConfig,
     metrics: Arc<Metrics>,
 ) -> Result<Notifier, LiquidatorError> {
+    build_notifier_with_pacing(config, metrics, std::time::Duration::ZERO)
+}
+
+fn build_notifier_with_pacing(
+    config: &ServiceConfig,
+    metrics: Arc<Metrics>,
+    pace: std::time::Duration,
+) -> Result<Notifier, LiquidatorError> {
     let channel: Box<dyn NotificationChannel> = match &config.telegram {
-        Some(telegram) => Box::new(telegram_channel(telegram)?),
+        Some(telegram) => Box::new(telegram_channel(telegram)?.with_pacing(pace)),
         None => Box::new(LogChannel),
     };
     let name = channel.name();
@@ -1149,17 +1157,9 @@ async fn apply_tick(
     // keeps later ticks quiet. Raised after the re-gauge so the count in
     // the message is the store's current one.
     for asset in named.unpriced.union(&swept.unpriced) {
-        instruments.notifier.notify(Notification {
-            kind: NotificationKind::ReserveUnpriced,
-            severity: Severity::High,
-            pool: pool.to_string(),
-            account: Some(asset.clone()),
-            message: format!(
-                "the oracle has no price for {asset}: {unvalued} tracked borrower(s) in this \
-                 pool cannot be valued until it returns; the contract refuses priced actions \
-                 on them meanwhile, and the bot keeps following the pool"
-            ),
-        });
+        instruments
+            .notifier
+            .notify(reserve_unpriced_notification(pool, asset, unvalued));
     }
     if scan_due(
         tick.sequence,
@@ -3366,7 +3366,8 @@ impl Service {
         log_validation(&config, &validations, &warnings);
 
         let metrics = Arc::new(Metrics::new());
-        let notifier = build_notifier(&config, Arc::clone(&metrics))?;
+        let notifier =
+            build_notifier_with_pacing(&config, Arc::clone(&metrics), SCAN_ONCE_TELEGRAM_PACE)?;
         notifier.restore_cooldowns(&store).await?;
         let notifier = Arc::new(notifier.with_cooldown_store(store.clone()));
         let instruments = Instruments {
@@ -3378,9 +3379,18 @@ impl Service {
         }
 
         let result = scan_pools(&config, &rpc, &store, &signing, &instruments, &shutdown_rx).await;
-        finish_scan_notifications(&notifier, DRAIN_BUDGET, result).await
+        finish_scan_notifications(&notifier, SCAN_ONCE_DRAIN_BUDGET, result).await
     }
 }
+
+/// Per-chat minimum spacing between Telegram sends in [`Service::scan_once`].
+/// Keeps a multi-position burst inside Telegram's per-chat rate limit without
+/// touching the continuous trading path.
+const SCAN_ONCE_TELEGRAM_PACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Drain budget for a paced wave of up to [`NOTIFY_IN_FLIGHT`] Telegram sends
+/// (plus bounded `429` `retry_after` backoff) in [`Service::scan_once`].
+const SCAN_ONCE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Drains in-flight notifications at the end of [`Service::scan_once`] and
 /// fails the job when the drain times out or any delivery was rejected. An
@@ -3463,23 +3473,35 @@ async fn scan_pools(
     shutdown: &watch::Receiver<bool>,
 ) -> Result<(), LiquidatorError> {
     let seed_sources = build_seed_sources(&config.seed, &config.pools)?;
-    let incomplete = seed_pools_needing_it(
-        rpc,
-        store,
-        &config.pools,
-        &seed_sources,
-        config.refresh_batch,
-        config.poll_interval,
-        shutdown,
-        instruments,
-    )
-    .await?;
-    if !incomplete.is_empty() {
-        let pools: Vec<&str> = incomplete.iter().map(String::as_str).collect();
-        return Err(LiquidatorError::Config(format!(
-            "scan-once could not seed every pool ({}); the job will retry",
-            pools.join(", ")
-        )));
+    // Only seed pools with no cursor yet: a pool that already has a cursor
+    // (even with zero tracked users) can resume straight from RPC events
+    // without failing on a seed-API outage. Retention gaps are still
+    // re-seeded inside `catch_up_pool`.
+    let mut unseeded = Vec::new();
+    for pool in &config.pools {
+        if store.cursor(&events_cursor(&pool.address)).await?.is_none() {
+            unseeded.push(pool.clone());
+        }
+    }
+    if !unseeded.is_empty() {
+        let incomplete = seed_pools_needing_it(
+            rpc,
+            store,
+            &unseeded,
+            &seed_sources,
+            config.refresh_batch,
+            config.poll_interval,
+            shutdown,
+            instruments,
+        )
+        .await?;
+        if !incomplete.is_empty() {
+            let pools: Vec<&str> = incomplete.iter().map(String::as_str).collect();
+            return Err(LiquidatorError::Config(format!(
+                "scan-once could not seed every pool ({}); the job will retry",
+                pools.join(", ")
+            )));
+        }
     }
     if *shutdown.borrow() {
         return Err(scan_shutdown());
@@ -3640,6 +3662,20 @@ async fn cursor_reached(
     Ok(cursor.is_some_and(|cursor| cursor.ledger >= target_head))
 }
 
+fn reserve_unpriced_notification(pool: &str, asset: &str, unvalued: i64) -> Notification {
+    Notification {
+        kind: NotificationKind::ReserveUnpriced,
+        severity: Severity::High,
+        pool: pool.to_string(),
+        account: Some(asset.to_string()),
+        message: format!(
+            "the oracle has no price for {asset}: {unvalued} tracked borrower(s) in this \
+             pool cannot be valued until it returns; the contract refuses priced actions \
+             on them meanwhile, and the bot keeps following the pool"
+        ),
+    }
+}
+
 /// Re-reads every tracked position and sends the alerts `decide` raises.
 /// Does not call [`Auctioneer::act`].
 #[allow(clippy::too_many_arguments)]
@@ -3664,11 +3700,13 @@ async fn alert_tracked(
     };
     let tracker = Tracker::new(rpc, store);
     let batch = usize::try_from(config.refresh_batch).unwrap_or(1).max(1);
+    let mut unpriced = BTreeSet::new();
     for chunk in accounts.chunks(batch) {
         if *shutdown.borrow() {
             return Err(scan_shutdown());
         }
-        tracker.refresh(&pool.address, chunk, tick).await?;
+        let outcome = tracker.refresh(&pool.address, chunk, tick).await?;
+        unpriced.extend(outcome.unpriced);
     }
     let mut to_decide = store.tracked_accounts(&pool.address).await?;
     let auctioneer = Auctioneer::new(rpc, store, auctioneer_config_from(config, signing), None)
@@ -3707,7 +3745,7 @@ async fn alert_tracked(
                     pool.address
                 )));
             }
-            if !instruments.notifier.drain(DRAIN_BUDGET).await {
+            if !instruments.notifier.drain(SCAN_ONCE_DRAIN_BUDGET).await {
                 return Err(LiquidatorError::Config(format!(
                     "scan-once timed out draining notifications for {}",
                     pool.address
@@ -3715,6 +3753,24 @@ async fn alert_tracked(
             }
         }
         to_decide = overflowed.into_iter().collect();
+    }
+    if !unpriced.is_empty() {
+        let (_, unvalued) = regauge_users(store, instruments, &pool.address).await?;
+        for asset in &unpriced {
+            if *shutdown.borrow() {
+                return Err(scan_shutdown());
+            }
+            let note = reserve_unpriced_notification(&pool.address, asset, unvalued);
+            if instruments.notifier.notify(note.clone()) == crate::notifier::Delivery::Dropped {
+                if !instruments.notifier.drain(SCAN_ONCE_DRAIN_BUDGET).await {
+                    return Err(LiquidatorError::Config(format!(
+                        "scan-once timed out draining notifications for {}",
+                        pool.address
+                    )));
+                }
+                let _ = instruments.notifier.notify(note);
+            }
+        }
     }
     Ok(())
 }
@@ -3731,7 +3787,7 @@ async fn drain_pending_alerts(
         if *shutdown.borrow() {
             return Err(scan_shutdown());
         }
-        if !notifier.drain(DRAIN_BUDGET).await {
+        if !notifier.drain(SCAN_ONCE_DRAIN_BUDGET).await {
             return Err(LiquidatorError::Config(format!(
                 "scan-once timed out draining notifications for {pool}"
             )));
@@ -9656,8 +9712,15 @@ mod tests {
             "value": to_base64(&value).expect("b64"),
         });
 
+        let analytics_down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(0)
+            .mount(&analytics_down)
+            .await;
+
         let rpc = ScriptedRpc::start().await;
-        for _ in 0..4 {
+        for _ in 0..3 {
             rpc.expect("getLatestLedger", scan_latest(103));
         }
         rpc.expect("getHealth", scan_health(103, 1));
@@ -9674,7 +9737,7 @@ mod tests {
         let pool = pool_config(harness::POOL, "C", &[], &[]);
         let mut config = filler_service_config(vec![pool], true, 0);
         config.alert_only = true;
-        config.seed.url = None;
+        config.seed.url = Some(analytics_down.uri());
         config.seed.file = None;
         let signing = SigningContext::from_config(
             &config,
@@ -9695,7 +9758,7 @@ mod tests {
         assert_eq!(
             rpc.calls("getEvents")[0]["startLedger"],
             101,
-            "seeding an empty pool must not overwrite a valid cursor"
+            "an empty pool with a valid cursor must resume polling without calling analytics"
         );
         assert_eq!(
             store
@@ -9717,6 +9780,89 @@ mod tests {
                     && note.account.as_deref() == Some(harness::USER_ONE)
             }),
             "borrower ingested from ledger 101 must be alerted: {sent:?}"
+        );
+        Ok(())
+    }
+
+    /// `alert_tracked` raises `ReserveUnpriced` when an oracle price is
+    /// missing during refresh, while still sending position alerts for
+    /// borrowers that can be valued.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_raises_reserve_unpriced_alarm_on_unpriced_asset(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let tick = harness::fixture_tick();
+        for account in [harness::USER_ONE, harness::USER_TWO] {
+            store
+                .upsert_user(&tracked_user(account, tick.sequence))
+                .await
+                .expect("seed user");
+        }
+        let unpriced = text(&mainnet_fixed_v2(), &["reserves", "2", "asset"]).to_string();
+        let unpriced_holder = harness::positions_entry_xdr(
+            harness::USER_TWO,
+            &[(2, 10_000_000_000)],
+            &[(1, 100_000_000)],
+        );
+        let bad_debt = bad_debt_positions_entry_xdr(harness::USER_ONE);
+
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect("getLatestLedger", scan_latest(tick.sequence));
+        for _ in 0..2 {
+            harness::script_snapshot_positions_unpriced(
+                &rpc,
+                &[
+                    (harness::USER_ONE, bad_debt.clone()),
+                    (harness::USER_TWO, unpriced_holder.clone()),
+                ],
+                &unpriced,
+            );
+        }
+
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let mut config = filler_service_config(vec![pool.clone()], true, 0);
+        config.alert_only = true;
+        let signing = SigningContext::from_config(
+            &config,
+            SigningKeys {
+                filler: None,
+                auctioneer: None,
+            },
+        )
+        .expect("signing");
+        let (instruments, recording) = recording_instruments();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+
+        alert_tracked(
+            &config,
+            &client,
+            &store,
+            &signing,
+            &instruments,
+            &shutdown,
+            &pool,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("alert_tracked");
+        assert!(instruments.notifier.drain(DRAIN_BUDGET).await);
+
+        let sent = recording.sent();
+        assert!(
+            sent.iter().any(|note| {
+                note.kind == NotificationKind::ReserveUnpriced
+                    && note.account.as_deref() == Some(unpriced.as_str())
+            }),
+            "missing oracle price must raise ReserveUnpriced: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|note| {
+                note.kind == NotificationKind::PositionEligible
+                    && note.account.as_deref() == Some(harness::USER_ONE)
+            }),
+            "valued eligible borrower must still be alerted: {sent:?}"
         );
         Ok(())
     }
