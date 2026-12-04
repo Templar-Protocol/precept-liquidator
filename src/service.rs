@@ -690,7 +690,12 @@ async fn seed_pools_needing_it(
         // survives any restart needs a durable marker, which is Phase 4's:
         // the skip test cannot ask "was this seed complete?" of a store
         // that does not record the answer.
-        if outcome.is_complete() {
+        // Only write the initial cursor when none is stored yet: a pool that
+        // already has a valid cursor and zero tracked users (for example, a
+        // quiet pool between `scan-once` runs) must keep that cursor so event
+        // ingestion reads every ledger since it rather than jumping to head
+        // over a first borrow that an hourly analytics seed does not list yet.
+        if outcome.is_complete() && cursor.is_none() {
             store
                 .set_cursor(
                     &events_cursor(&pool.address),
@@ -3373,24 +3378,48 @@ impl Service {
         }
 
         let result = scan_pools(&config, &rpc, &store, &signing, &instruments, &shutdown_rx).await;
-        if !notifier.drain(DRAIN_BUDGET).await {
-            tracing::warn!(
-                budget_secs = DRAIN_BUDGET.as_secs(),
-                "notification drain timed out"
-            );
-        }
-        result
+        finish_scan_notifications(&notifier, DRAIN_BUDGET, result).await
     }
+}
+
+/// Drains in-flight notifications at the end of [`Service::scan_once`] and
+/// fails the job when the drain times out or any delivery was rejected. An
+/// earlier scan error is preserved rather than masked.
+async fn finish_scan_notifications(
+    notifier: &Notifier,
+    budget: std::time::Duration,
+    scan_result: Result<(), LiquidatorError>,
+) -> Result<(), LiquidatorError> {
+    let drained = notifier.drain(budget).await;
+    if !drained {
+        tracing::warn!(
+            budget_secs = budget.as_secs(),
+            "notification drain timed out"
+        );
+    }
+    scan_result?;
+    if !drained {
+        return Err(LiquidatorError::Config(
+            "scan-once timed out waiting for notifications to finish".to_string(),
+        ));
+    }
+    let failed = notifier.failed_deliveries();
+    if failed > 0 {
+        return Err(LiquidatorError::Config(format!(
+            "scan-once had {failed} failed notification delivery(s)"
+        )));
+    }
+    Ok(())
 }
 
 /// Postgres advisory-lock key for [`Service::scan_once`]. Distinct from the
 /// lock sqlx takes while migrating.
 const SCAN_ONCE_LOCK: i64 = 7_310_001;
 
-/// How many poller passes one pool may take to reach chain head. A pass
-/// commits the cursor to the head it read at the start, so a chain that
-/// keeps closing needs more than one; past this the range is not draining
-/// and the job should fail rather than exit 0 short of head.
+/// How many poller passes one pool may take to reach the target head
+/// captured when catch-up started. More than one pass is needed when the
+/// event stream does not drain in one pass or an RPC node lags; past this
+/// the job fails rather than exit 0 short of the target head.
 const SCAN_ONCE_PASSES: u32 = 8;
 
 /// Takes the scan-once session lock on a new connection. The connection
@@ -3514,11 +3543,15 @@ async fn catch_up_pool(
         sequence: 0,
         close_time: 0,
     });
+    let target_head = rpc.latest_ledger().await?.sequence;
+    if cursor_reached(store, &pool.address, target_head).await? {
+        return Ok(());
+    }
     for _ in 0..SCAN_ONCE_PASSES {
         if *shutdown.borrow() {
             return Err(scan_shutdown());
         }
-        let tick = drive_poll(
+        let _tick = drive_poll(
             &mut poller,
             &sender,
             &mut receiver,
@@ -3532,19 +3565,19 @@ async fn catch_up_pool(
             &pool.address,
         )
         .await?;
-        if tick.is_none() && cursor_reached_head(rpc, store, &pool.address).await? {
+        if cursor_reached(store, &pool.address, target_head).await? {
             return Ok(());
         }
     }
     tracing::error!(
         pool = pool.address,
+        target_head,
         passes = SCAN_ONCE_PASSES,
         "scan-once could not catch this pool up"
     );
-    let head = rpc.latest_ledger().await?;
     Err(LiquidatorError::Ledger(
         crate::ledger::LedgerError::NotApplied {
-            ledger: head.sequence,
+            ledger: target_head,
         },
     ))
 }
@@ -3598,14 +3631,13 @@ async fn drive_poll(
     }
 }
 
-async fn cursor_reached_head(
-    rpc: &RpcClient,
+async fn cursor_reached(
     store: &Store,
     pool: &str,
+    target_head: u32,
 ) -> Result<bool, LiquidatorError> {
-    let head = rpc.latest_ledger().await?;
     let cursor = store.cursor(&events_cursor(pool)).await?;
-    Ok(cursor.is_some_and(|cursor| cursor.ledger >= head.sequence))
+    Ok(cursor.is_some_and(|cursor| cursor.ledger >= target_head))
 }
 
 /// Re-reads every tracked position and sends the alerts `decide` raises.
@@ -9392,6 +9424,7 @@ mod tests {
         rpc.expect("getHealth", scan_health(103, 100));
         rpc.expect("getLatestLedger", scan_latest(103));
         rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect("getLatestLedger", scan_latest(103));
         rpc.expect(
             "getEvents",
             json!({"latestLedger": 103, "cursor": "103-0", "events": []}),
@@ -9582,6 +9615,258 @@ mod tests {
             "the first wave should saturate permits so the retry path is exercised: {rendered}"
         );
         Ok(())
+    }
+
+    /// A pool with zero tracked borrowers and a valid cursor must keep that
+    /// cursor during startup seeding so a first borrow since the previous
+    /// run is ingested through `scan_pools` instead of skipped.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_preserves_valid_cursor_on_empty_pool_and_tracks_first_borrow(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        store
+            .set_cursor(
+                &events_cursor(harness::POOL),
+                &Cursor {
+                    ledger: 100,
+                    paging_token: None,
+                },
+            )
+            .await
+            .expect("cursor");
+
+        let topics = [
+            symbol("borrow").expect("symbol"),
+            address(USDC).expect("asset"),
+            address(harness::USER_ONE).expect("user"),
+        ];
+        let value = sc_vec(vec![i128_val(1_000), i128_val(900)]).expect("value");
+        let borrow_event = json!({
+            "type": "contract",
+            "ledger": 101,
+            "ledgerClosedAt": "2026-09-05T14:28:07Z",
+            "contractId": harness::POOL,
+            "id": "101-0",
+            "operationIndex": 0,
+            "transactionIndex": 1,
+            "txHash": "ab".repeat(32),
+            "inSuccessfulContractCall": true,
+            "topic": topics.iter().map(|t| to_base64(t).expect("b64")).collect::<Vec<_>>(),
+            "value": to_base64(&value).expect("b64"),
+        });
+
+        let rpc = ScriptedRpc::start().await;
+        for _ in 0..4 {
+            rpc.expect("getLatestLedger", scan_latest(103));
+        }
+        rpc.expect("getHealth", scan_health(103, 1));
+        rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 103, "cursor": "103-0", "events": [borrow_event]}),
+        );
+        // Three snapshots: tick refresh, alert_tracked refresh, and decide.
+        for _ in 0..3 {
+            script_snapshot_bad_debt(&rpc, harness::USER_ONE);
+        }
+
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let mut config = filler_service_config(vec![pool], true, 0);
+        config.alert_only = true;
+        config.seed.url = None;
+        config.seed.file = None;
+        let signing = SigningContext::from_config(
+            &config,
+            SigningKeys {
+                filler: None,
+                auctioneer: None,
+            },
+        )
+        .expect("signing");
+        let (instruments, recording) = recording_instruments();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+
+        scan_pools(&config, &client, &store, &signing, &instruments, &shutdown)
+            .await
+            .expect("scan_pools");
+        assert!(instruments.notifier.drain(DRAIN_BUDGET).await);
+
+        assert_eq!(
+            rpc.calls("getEvents")[0]["startLedger"],
+            101,
+            "seeding an empty pool must not overwrite a valid cursor"
+        );
+        assert_eq!(
+            store
+                .tracked_accounts(harness::POOL)
+                .await
+                .expect("tracked"),
+            vec![harness::USER_ONE.to_string()]
+        );
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(cursor.ledger, 103);
+        let sent = recording.sent();
+        assert!(
+            sent.iter().any(|note| {
+                note.kind == NotificationKind::PositionEligible
+                    && note.account.as_deref() == Some(harness::USER_ONE)
+            }),
+            "borrower ingested from ledger 101 must be alerted: {sent:?}"
+        );
+        Ok(())
+    }
+
+    /// A moving chain head must not starve the alert pass: `catch_up_pool`
+    /// captures a target head when it starts and succeeds once the committed
+    /// cursor reaches that target, even if newer ledgers keep closing.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_finishes_catch_up_when_chain_head_keeps_advancing(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        store
+            .set_cursor(
+                &events_cursor(harness::POOL),
+                &Cursor {
+                    ledger: 100,
+                    paging_token: None,
+                },
+            )
+            .await
+            .expect("cursor");
+        let rpc = ScriptedRpc::start().await;
+        // Target head captured at start is 103; first poll hits a lagging
+        // view at 102, second poll advances to 104 (past 103) while the
+        // chain keeps moving.
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect("getHealth", scan_health(102, 1));
+        rpc.expect("getLatestLedger", scan_latest(102));
+        rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 102, "cursor": "102-0", "events": []}),
+        );
+        rpc.expect("getHealth", scan_health(104, 1));
+        rpc.expect("getLatestLedger", scan_latest(104));
+        rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 104, "cursor": "104-0", "events": []}),
+        );
+
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let config = filler_service_config(vec![pool.clone()], true, 0);
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        catch_up_pool(
+            &config,
+            &client,
+            &store,
+            &[],
+            &Instruments::for_tests(),
+            &shutdown,
+            &pool,
+        )
+        .await
+        .expect("caught up past starting target head despite advancing ledgers");
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(cursor.ledger, 104);
+        Ok(())
+    }
+
+    /// One-shot scan must not exit `0` when the notification channel rejects
+    /// a delivery or when the final drain times out with an alert still in
+    /// flight and an empty retry buffer.
+    #[tokio::test]
+    async fn scan_once_fails_on_rejected_delivery_or_final_drain_timeout() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use crate::notifier::{Delivery, NotificationChannel, NotifyError};
+
+        struct RejectChannel;
+        impl NotificationChannel for RejectChannel {
+            fn name(&self) -> &'static str {
+                "reject"
+            }
+
+            fn send<'a>(
+                &'a self,
+                _notification: &'a Notification,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+                Box::pin(async { Err(NotifyError::Channel("telegram 500".to_string())) })
+            }
+        }
+
+        struct BlockedChannel {
+            release: Arc<tokio::sync::Notify>,
+            released: AtomicBool,
+        }
+        impl NotificationChannel for Arc<BlockedChannel> {
+            fn name(&self) -> &'static str {
+                "blocked"
+            }
+
+            fn send<'a>(
+                &'a self,
+                _notification: &'a Notification,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+                Box::pin(async move {
+                    loop {
+                        let notified = self.release.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.released.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        let note = || Notification {
+            kind: NotificationKind::PositionEligible,
+            severity: Severity::High,
+            pool: harness::POOL.to_string(),
+            account: Some(harness::USER_ONE.to_string()),
+            message: "eligible".to_string(),
+        };
+
+        let rejecting = Notifier::new(Box::new(RejectChannel), Duration::from_hours(24));
+        assert_eq!(rejecting.notify(note()), Delivery::Queued);
+        let err = finish_scan_notifications(&rejecting, DRAIN_BUDGET, Ok(()))
+            .await
+            .expect_err("rejected delivery must fail scan-once");
+        assert!(
+            err.to_string().contains("failed notification delivery"),
+            "{err}"
+        );
+
+        let blocked = Arc::new(BlockedChannel {
+            release: Arc::new(tokio::sync::Notify::new()),
+            released: AtomicBool::new(false),
+        });
+        let hanging = Notifier::new(Box::new(Arc::clone(&blocked)), Duration::from_hours(24));
+        assert_eq!(hanging.notify(note()), Delivery::Queued);
+        let err = finish_scan_notifications(&hanging, Duration::from_millis(50), Ok(()))
+            .await
+            .expect_err("final drain timeout must fail scan-once");
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        blocked.released.store(true, Ordering::SeqCst);
+        blocked.release.notify_waiters();
+        assert!(hanging.drain(Duration::from_secs(2)).await);
     }
 
     /// Two sessions cannot both hold the scan-once lock. The second run

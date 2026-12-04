@@ -45,6 +45,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -492,6 +493,9 @@ struct Inner {
     /// Where a successful delivery is recorded so a later process honours
     /// the same cooldown. `None` until [`Notifier::with_cooldown_store`].
     cooldowns: Option<Store>,
+    /// Deliveries rejected by the configured channel. Read by one-shot runs
+    /// after [`Notifier::drain`] so a failed send does not exit `0`.
+    failed_deliveries: AtomicU64,
 }
 
 impl Inner {
@@ -553,6 +557,7 @@ impl Notifier {
                 permits: Arc::new(Semaphore::new(NOTIFY_IN_FLIGHT)),
                 metrics: None,
                 cooldowns: None,
+                failed_deliveries: AtomicU64::new(0),
             }),
         }
     }
@@ -722,6 +727,7 @@ impl Notifier {
             let _permit = permit;
             if let Err(error) = inner.channel.send(&notification).await {
                 inner.roll_back(&key, now);
+                inner.failed_deliveries.fetch_add(1, Ordering::Release);
                 tracing::warn!(
                     channel = inner.channel.name(),
                     // The error's own text, which a channel must keep free
@@ -764,6 +770,12 @@ impl Notifier {
         });
         self.inner.record(kind, DeliveryLabel::Queued);
         Delivery::Queued
+    }
+
+    /// How many deliveries this notifier's channel rejected since startup.
+    #[must_use]
+    pub fn failed_deliveries(&self) -> u64 {
+        self.inner.failed_deliveries.load(Ordering::Acquire)
     }
 
     /// How many deliveries are in flight: spawned and not yet finished.
