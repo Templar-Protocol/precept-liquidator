@@ -118,9 +118,9 @@ pub(crate) fn script_snapshot(rpc: &ScriptedRpc, accounts: &[&str]) {
 /// Scripts one `PoolReader::snapshot` *attempt* the chain moves under: the
 /// shape read answers at `ledger` and the entry read after it at
 /// `ledger + 1`, so the attempt ends in `ChainError::LedgerMoved` before
-/// any oracle read. `snapshot` makes `SNAPSHOT_ATTEMPTS` of these before
-/// it returns the refusal to its caller, so a test that needs the caller
-/// to see one scripts that many.
+/// any oracle read. `snapshot` makes `SNAPSHOT_ATTEMPTS` of these, pausing
+/// between them, before it returns the refusal to its caller, so a test
+/// that needs the caller to see one scripts that many.
 pub(crate) fn script_moved_snapshot(rpc: &ScriptedRpc, ledger: u32) {
     let fixture = mainnet_fixed_v2();
     rpc.expect(
