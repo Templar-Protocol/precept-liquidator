@@ -1040,7 +1040,7 @@ async fn handle_message(
                 .seed(&pool, seed_sources, tick, cadence.refresh_batch, shutdown)
                 .await?;
             regauge_users(tracker.store(), instruments, &pool).await?;
-            if outcome.failed_sources == 0 {
+            if outcome.is_complete() {
                 state.needs_reseed.remove(&pool);
             }
         }
@@ -1249,7 +1249,7 @@ async fn full_scan(
             failed_sources = outcome.failed_sources,
             "retried an incomplete seed"
         );
-        if outcome.failed_sources == 0 {
+        if outcome.is_complete() {
             state.needs_reseed.remove(pool);
         }
     }
@@ -3529,14 +3529,9 @@ async fn catch_up_pool(
             shutdown,
             instruments,
             &tick_tx,
+            &pool.address,
         )
         .await?;
-        if state.needs_reseed.contains(&pool.address) {
-            return Err(LiquidatorError::Config(format!(
-                "scan-once could not reseed {} after an events gap",
-                pool.address
-            )));
-        }
         if tick.is_none() && cursor_reached_head(rpc, store, &pool.address).await? {
             return Ok(());
         }
@@ -3566,6 +3561,7 @@ async fn drive_poll(
     shutdown: &watch::Receiver<bool>,
     instruments: &Instruments,
     tick_tx: &watch::Sender<LedgerTick>,
+    pool: &str,
 ) -> Result<Option<LedgerTick>, LiquidatorError> {
     let pass = poller.poll_once(sender);
     tokio::pin!(pass);
@@ -3587,6 +3583,15 @@ async fn drive_poll(
                     message,
                 )
                 .await?;
+                // Stop before a trailing `Tick` can be acknowledged and commit
+                // the cursor past the gap: the next `scan-once` run starts with
+                // a fresh `LoopState`, so leaving the cursor behind the gap is
+                // what makes it retry the reseed.
+                if state.needs_reseed.contains(pool) {
+                    return Err(LiquidatorError::Config(format!(
+                        "scan-once could not reseed {pool} after an events gap"
+                    )));
+                }
             }
             result = &mut pass => return Ok(result?),
         }
@@ -3633,30 +3638,73 @@ async fn alert_tracked(
         }
         tracker.refresh(&pool.address, chunk, tick).await?;
     }
-    let accounts = store.tracked_accounts(&pool.address).await?;
+    let mut to_decide = store.tracked_accounts(&pool.address).await?;
     let auctioneer = Auctioneer::new(rpc, store, auctioneer_config_from(config, signing), None)
         .with_alerts(
             Arc::clone(&instruments.notifier),
             config.chain.network_passphrase.clone(),
             pool_names.clone(),
         );
-    for chunk in accounts.chunks(batch) {
+    while !to_decide.is_empty() {
+        let mut overflowed = BTreeSet::new();
+        for chunk in to_decide.chunks(batch) {
+            if *shutdown.borrow() {
+                return Err(scan_shutdown());
+            }
+            let users: Vec<TrackedUser> = chunk
+                .iter()
+                .map(|account| TrackedUser {
+                    pool: pool.address.clone(),
+                    account: account.clone(),
+                    health_factor: None,
+                    collateral: BTreeMap::new(),
+                    liabilities: BTreeMap::new(),
+                    updated_ledger: tick.sequence,
+                    recheck_ledger: None,
+                })
+                .collect();
+            auctioneer.decide(&pool.address, &users, tick).await?;
+            overflowed.extend(auctioneer.take_overflowed_alerts());
+            drain_pending_alerts(&auctioneer, &instruments.notifier, &pool.address, shutdown)
+                .await?;
+        }
+        if !overflowed.is_empty() {
+            if overflowed.len() >= to_decide.len() {
+                return Err(LiquidatorError::Config(format!(
+                    "scan-once could not clear overflowed alerts for {}",
+                    pool.address
+                )));
+            }
+            if !instruments.notifier.drain(DRAIN_BUDGET).await {
+                return Err(LiquidatorError::Config(format!(
+                    "scan-once timed out draining notifications for {}",
+                    pool.address
+                )));
+            }
+        }
+        to_decide = overflowed.into_iter().collect();
+    }
+    Ok(())
+}
+
+/// Drains in-flight deliveries and retries alerts buffered because every
+/// notifier permit was occupied, before the one-shot auctioneer is dropped.
+async fn drain_pending_alerts(
+    auctioneer: &Auctioneer<'_>,
+    notifier: &Notifier,
+    pool: &str,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), LiquidatorError> {
+    while auctioneer.has_pending_alerts() {
         if *shutdown.borrow() {
             return Err(scan_shutdown());
         }
-        let users: Vec<TrackedUser> = chunk
-            .iter()
-            .map(|account| TrackedUser {
-                pool: pool.address.clone(),
-                account: account.clone(),
-                health_factor: None,
-                collateral: BTreeMap::new(),
-                liabilities: BTreeMap::new(),
-                updated_ledger: tick.sequence,
-                recheck_ledger: None,
-            })
-            .collect();
-        auctioneer.decide(&pool.address, &users, tick).await?;
+        if !notifier.drain(DRAIN_BUDGET).await {
+            return Err(LiquidatorError::Config(format!(
+                "scan-once timed out draining notifications for {pool}"
+            )));
+        }
+        auctioneer.retry_dropped_alerts();
     }
     Ok(())
 }
@@ -9310,6 +9358,229 @@ mod tests {
             .expect("cursor read")
             .expect("cursor");
         assert_eq!(cursor.ledger, 103);
+        Ok(())
+    }
+
+    /// An incomplete gap reseed must leave the stored cursor behind the
+    /// gap rather than committing chain head over it, so the next fresh
+    /// `scan-once` run sees the gap again and finishes the reseed.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_keeps_the_cursor_behind_an_incomplete_gap_reseed(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        store
+            .set_cursor(
+                &events_cursor(harness::POOL),
+                &Cursor {
+                    ledger: 10,
+                    paging_token: None,
+                },
+            )
+            .await
+            .expect("cursor");
+        let unreachable = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&unreachable)
+            .await;
+        let failing_sources = vec![SeedSource::Analytics(
+            AnalyticsSeed::new(&unreachable.uri(), 100_000_000).expect("seed url"),
+        )];
+
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect("getHealth", scan_health(103, 100));
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 103, "cursor": "103-0", "events": []}),
+        );
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let config = filler_service_config(vec![pool.clone()], true, 0);
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let error = catch_up_pool(
+            &config,
+            &client,
+            &store,
+            &failing_sources,
+            &Instruments::for_tests(),
+            &shutdown,
+            &pool,
+        )
+        .await
+        .expect_err("incomplete gap reseed must fail");
+        assert!(error.to_string().contains("could not reseed"), "{error}");
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(
+            cursor.ledger, 10,
+            "the cursor must stay behind the gap until the reseed completes"
+        );
+
+        // Next `scan-once` process starts with a fresh `LoopState` and sees
+        // the same gap because the cursor did not advance.
+        let retry_rpc = ScriptedRpc::start().await;
+        retry_rpc.expect("getHealth", scan_health(103, 100));
+        retry_rpc.expect("getHealth", scan_health(103, 100));
+        for _ in 0..4 {
+            retry_rpc.expect("getLatestLedger", scan_latest(103));
+        }
+        retry_rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 103, "cursor": "103-0", "events": []}),
+        );
+        let retry_client = RpcClient::new(&retry_rpc.url(), None).expect("client");
+        catch_up_pool(
+            &config,
+            &retry_client,
+            &store,
+            &[],
+            &Instruments::for_tests(),
+            &shutdown,
+            &pool,
+        )
+        .await
+        .expect("retry completes the gap reseed");
+        assert_eq!(retry_rpc.calls("getEvents")[0]["startLedger"], 100);
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(cursor.ledger, 103);
+        Ok(())
+    }
+
+    /// When a single `alert_tracked` batch has more alertable borrowers than
+    /// the notifier's `NOTIFY_IN_FLIGHT` permits and delivery is slow,
+    /// `scan-once` drains and retries the buffered alerts before returning
+    /// rather than dropping them with the local `Auctioneer`.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_retries_dropped_alerts_above_in_flight_limit(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use crate::notifier::{NotificationChannel, NotifyError, NOTIFY_IN_FLIGHT};
+
+        struct SlowFirstWave {
+            calls: AtomicUsize,
+            sent: Mutex<Vec<Notification>>,
+        }
+
+        impl NotificationChannel for Arc<SlowFirstWave> {
+            fn name(&self) -> &'static str {
+                "slow-first-wave"
+            }
+
+            fn send<'a>(
+                &'a self,
+                notification: &'a Notification,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+                Box::pin(async move {
+                    if self.calls.fetch_add(1, Ordering::SeqCst) < NOTIFY_IN_FLIGHT {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                    self.sent
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(notification.clone());
+                    Ok(())
+                })
+            }
+        }
+
+        let store = Store::from_pool(db);
+        let tick = harness::fixture_tick();
+        let total = NOTIFY_IN_FLIGHT + 3;
+        let accounts: Vec<String> = (100_u8..100_u8 + u8::try_from(total).expect("fits"))
+            .map(synthetic_account)
+            .collect();
+        for account in &accounts {
+            store
+                .upsert_user(&tracked_user(account, tick.sequence))
+                .await
+                .expect("seed user");
+        }
+        let positions: Vec<(&str, String)> = accounts
+            .iter()
+            .map(|account| (account.as_str(), bad_debt_positions_entry_xdr(account)))
+            .collect();
+
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect("getLatestLedger", scan_latest(tick.sequence));
+        script_snapshot_positions(&rpc, &positions);
+        script_snapshot_positions(&rpc, &positions);
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+
+        let channel = Arc::new(SlowFirstWave {
+            calls: AtomicUsize::new(0),
+            sent: Mutex::new(Vec::new()),
+        });
+        let metrics = Arc::new(Metrics::new());
+        let notifier = Arc::new(
+            Notifier::new(
+                Box::new(Arc::clone(&channel)),
+                std::time::Duration::from_hours(24),
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        );
+        let instruments = Instruments {
+            metrics: Arc::clone(&metrics),
+            notifier: Arc::clone(&notifier),
+        };
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let mut config = filler_service_config(vec![pool.clone()], true, 0);
+        config.alert_only = true;
+        config.refresh_batch = 20;
+        let signing = SigningContext::from_config(
+            &config,
+            SigningKeys {
+                filler: None,
+                auctioneer: None,
+            },
+        )
+        .expect("signing");
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+
+        alert_tracked(
+            &config,
+            &client,
+            &store,
+            &signing,
+            &instruments,
+            &shutdown,
+            &pool,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("alert_tracked");
+        assert!(notifier.drain(DRAIN_BUDGET).await);
+
+        let sent: BTreeSet<String> = channel
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|note| note.kind == NotificationKind::PositionEligible)
+            .filter_map(|note| note.account.clone())
+            .collect();
+        let expected: BTreeSet<String> = accounts.into_iter().collect();
+        assert_eq!(sent, expected, "every alertable borrower must be delivered");
+        let rendered = metrics.render();
+        assert!(
+            rendered
+                .contains("notifications_total{kind=\"position_eligible\",delivery=\"dropped\"}"),
+            "the first wave should saturate permits so the retry path is exercised: {rendered}"
+        );
         Ok(())
     }
 

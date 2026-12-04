@@ -122,7 +122,9 @@ key in a file that is committed.
 DRY_RUN=true
 ALERT_ONLY=true
 RPC_URL=https://mainnet.sorobanrpc.com
-RPC_API_KEY=...            # secret, environment only
+# for a keyed RPC provider, set both (one alone fails startup):
+# RPC_API_KEY_HEADER=X-API-Key
+# RPC_API_KEY=...          # secret, environment only
 NETWORK=mainnet
 POOLS_FILE=./pools.toml
 DATABASE_URL=postgres://...
@@ -173,12 +175,12 @@ double-alerting.
 
 ```bash
 gcloud run jobs deploy precept-liquidator-scan \
-  --image ghcr.io/templar-protocol/precept-liquidator:0.2.0 \
+  --image ghcr.io/templar-protocol/precept-liquidator:<version> \
   --region REGION \
   --tasks 1 \
   --parallelism 1 \
   --set-env-vars RUN_MODE=scan-once,ALERT_ONLY=true,DRY_RUN=true,NETWORK=mainnet,RPC_URL=https://mainnet.sorobanrpc.com,TELEGRAM_CHAT_ID=CHAT \
-  --set-secrets DATABASE_URL=DATABASE_URL:latest,RPC_API_KEY=RPC_API_KEY:latest,TELEGRAM_BOT_TOKEN=TELEGRAM_BOT_TOKEN:latest
+  --set-secrets DATABASE_URL=DATABASE_URL:latest,TELEGRAM_BOT_TOKEN=TELEGRAM_BOT_TOKEN:latest
 
 gcloud scheduler jobs create http precept-liquidator-scan \
   --location REGION \
@@ -189,9 +191,13 @@ gcloud scheduler jobs create http precept-liquidator-scan \
 ```
 
 No signing key is set. `POOLS_FILE` or `POOLS_TOML` is still required;
-mount the pools file or pass `POOLS_TOML` in `--set-env-vars`. The image
-tag is the published release. The scheduler service account needs
-permission to run the job.
+mount the pools file or pass `POOLS_TOML` in `--set-env-vars`. For a
+keyed RPC provider, also set `RPC_API_KEY_HEADER` in `--set-env-vars`
+together with `RPC_API_KEY=RPC_API_KEY:latest` in `--set-secrets`
+(setting one without the other fails startup). Pin `<version>` to a
+release tag built with `scan-once` (post-`0.2.0`, see `CHANGELOG.md`)
+or your own built image tag — `:0.2.0` predates `scan-once`. The
+scheduler service account needs permission to run the job.
 
 ## Quickstart
 

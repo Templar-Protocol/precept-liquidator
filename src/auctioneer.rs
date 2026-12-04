@@ -669,6 +669,16 @@ impl<'a> Auctioneer<'a> {
         std::mem::take(&mut *overflowed)
     }
 
+    /// Whether any dropped eligibility alert is waiting for
+    /// [`Self::retry_dropped_alerts`].
+    pub(crate) fn has_pending_alerts(&self) -> bool {
+        !self
+            .pending_alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// Sends eligibility alerts a previous tick could not hand to the
     /// channel because every in-flight permit was taken. [`Delivery::Dropped`]
     /// rolls the dedup entry back, so this is a new attempt, not a second
