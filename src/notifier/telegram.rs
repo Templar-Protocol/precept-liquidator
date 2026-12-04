@@ -193,6 +193,14 @@ impl TelegramChannel {
         let mut next_send = self.next_send.lock().await;
         for attempt in 0..=MAX_429_RETRIES {
             if let Some(deadline) = *next_send {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining > MAX_RETRY_AFTER {
+                    return Err(NotifyError::Channel(format!(
+                        "telegram rate limit active for another {}s (exceeds {}s retry budget)",
+                        remaining.as_secs(),
+                        MAX_RETRY_AFTER.as_secs()
+                    )));
+                }
                 tokio::time::sleep_until(deadline).await;
             }
             let (status, raw) = self.call("sendMessage", Some(&body)).await?;
@@ -201,16 +209,17 @@ impl TelegramChannel {
                 *next_send = Some(tokio::time::Instant::now() + self.min_interval);
                 return Ok(());
             }
-            if status == StatusCode::TOO_MANY_REQUESTS && attempt < MAX_429_RETRIES {
+            if status == StatusCode::TOO_MANY_REQUESTS {
                 let retry_after = reply
                     .parameters
                     .and_then(|params| params.retry_after)
                     .map_or(self.min_interval, Duration::from_secs);
-                if retry_after <= MAX_RETRY_AFTER {
-                    let wait = retry_after.max(self.min_interval);
-                    *next_send = Some(tokio::time::Instant::now() + wait);
+                let wait = retry_after.max(self.min_interval);
+                *next_send = Some(tokio::time::Instant::now() + wait);
+                if attempt < MAX_429_RETRIES && retry_after <= MAX_RETRY_AFTER {
                     continue;
                 }
+                return Err(refusal(status, reply.description.as_deref()));
             }
             *next_send = Some(tokio::time::Instant::now() + self.min_interval);
             return Err(refusal(status, reply.description.as_deref()));
@@ -498,5 +507,16 @@ mod tests {
             .await
             .expect_err("oversized retry_after must fail");
         assert!(err.to_string().contains("429"), "{err}");
+
+        // A queued second message sees the preserved 120s deadline and fails
+        // promptly without sending another HTTP request (`.expect(1)` above).
+        let second_err = capped
+            .send(&sample(Severity::Medium))
+            .await
+            .expect_err("queued send under active oversized backoff must fail promptly");
+        assert!(
+            second_err.to_string().contains("rate limit"),
+            "{second_err}"
+        );
     }
 }
