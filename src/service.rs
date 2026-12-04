@@ -3633,46 +3633,105 @@ async fn drive_poll(
                 let Some(message) = message else {
                     return Err(LiquidatorError::Ledger(crate::ledger::LedgerError::Closed));
                 };
-                // Free notifier permits before handling another catch-up
-                // message when all permits are busy (or before acknowledging a
-                // `Tick`), so catch-up alarms (`StockWasmDetected`,
-                // `EventGap`, `ReserveUnpriced`) are never silently dropped
-                // behind a committed cursor.
-                let saturated =
-                    instruments.notifier.in_flight() >= crate::notifier::NOTIFY_IN_FLIGHT;
-                let flushing_tick = matches!(message, PollerMessage::Tick { .. })
-                    && instruments.notifier.in_flight() > 0;
-                if (saturated || flushing_tick)
-                    && !instruments.notifier.drain(SCAN_ONCE_DRAIN_BUDGET).await
-                {
-                    return Err(LiquidatorError::Config(format!(
-                        "scan-once timed out draining catch-up notifications for {pool}"
-                    )));
-                }
-                handle_message(
-                    tracker,
-                    seed_sources,
-                    cadence,
-                    state,
-                    shutdown,
-                    instruments,
-                    tick_tx,
-                    message,
-                )
-                .await?;
-                // Stop before a trailing `Tick` can be acknowledged and commit
-                // the cursor past the gap: the next `scan-once` run starts with
-                // a fresh `LoopState`, so leaving the cursor behind the gap is
-                // what makes it retry the reseed.
-                if state.needs_reseed.contains(pool) {
-                    return Err(LiquidatorError::Config(format!(
-                        "scan-once could not reseed {pool} after an events gap"
-                    )));
+                match message {
+                    PollerMessage::Tick {
+                        pool: tick_pool,
+                        tick,
+                        ack,
+                    } => {
+                        // Drain and verify every prior catch-up alarm
+                        // (`StockWasmDetected`, `EventGap`) before applying
+                        // the tick — even if its permit already freed after
+                        // a rejected send — so a failed alarm never commits
+                        // the cursor past the event that raised it.
+                        ensure_catch_up_notifications_ok(&instruments.notifier, pool).await?;
+                        let dropped_before = instruments.notifier.dropped_deliveries();
+                        let (inner_ack, inner_applied) = tokio::sync::oneshot::channel();
+                        handle_message(
+                            tracker,
+                            seed_sources,
+                            cadence,
+                            state,
+                            shutdown,
+                            instruments,
+                            tick_tx,
+                            PollerMessage::Tick {
+                                pool: tick_pool,
+                                tick,
+                                ack: inner_ack,
+                            },
+                        )
+                        .await?;
+                        // Also verify any `ReserveUnpriced` alarms queued
+                        // inside `apply_tick` before forwarding `ack` to let
+                        // `poll_once` commit the cursor.
+                        ensure_catch_up_notifications_ok(&instruments.notifier, pool).await?;
+                        if instruments.notifier.dropped_deliveries() > dropped_before {
+                            return Err(LiquidatorError::Config(format!(
+                                "scan-once dropped in-tick notification(s) for {pool}; leaving cursor uncommitted"
+                            )));
+                        }
+                        if inner_applied.await.is_ok() {
+                            let _ = ack.send(());
+                        }
+                    }
+                    other => {
+                        if instruments.notifier.in_flight() >= crate::notifier::NOTIFY_IN_FLIGHT {
+                            ensure_catch_up_notifications_ok(&instruments.notifier, pool).await?;
+                        }
+                        handle_message(
+                            tracker,
+                            seed_sources,
+                            cadence,
+                            state,
+                            shutdown,
+                            instruments,
+                            tick_tx,
+                            other,
+                        )
+                        .await?;
+                        // Stop before a trailing `Tick` can be acknowledged and commit
+                        // the cursor past the gap: the next `scan-once` run starts with
+                        // a fresh `LoopState`, so leaving the cursor behind the gap is
+                        // what makes it retry the reseed.
+                        if state.needs_reseed.contains(pool) {
+                            return Err(LiquidatorError::Config(format!(
+                                "scan-once could not reseed {pool} after an events gap"
+                            )));
+                        }
+                    }
                 }
             }
             result = &mut pass => return Ok(result?),
         }
     }
+}
+
+/// Drains in-flight catch-up notifications and fails if draining timed out or
+/// any delivery or cooldown write failed, keeping the events cursor behind
+/// the unacknowledged tick so the next `scan-once` run replays the events.
+async fn ensure_catch_up_notifications_ok(
+    notifier: &Notifier,
+    pool: &str,
+) -> Result<(), LiquidatorError> {
+    if notifier.in_flight() > 0 && !notifier.drain(SCAN_ONCE_DRAIN_BUDGET).await {
+        return Err(LiquidatorError::Config(format!(
+            "scan-once timed out draining catch-up notifications for {pool}"
+        )));
+    }
+    let failed = notifier.failed_deliveries();
+    if failed > 0 {
+        return Err(LiquidatorError::Config(format!(
+            "scan-once had {failed} failed catch-up notification delivery(s) for {pool}"
+        )));
+    }
+    let failed_writes = notifier.failed_cooldown_writes();
+    if failed_writes > 0 {
+        return Err(LiquidatorError::Config(format!(
+            "scan-once failed to persist {failed_writes} catch-up notification cooldown(s) for {pool}"
+        )));
+    }
+    Ok(())
 }
 
 async fn cursor_reached(
@@ -10035,6 +10094,155 @@ mod tests {
         blocked.released.store(true, Ordering::SeqCst);
         blocked.release.notify_waiters();
         assert!(hanging.drain(Duration::from_secs(2)).await);
+    }
+
+    /// If a catch-up alarm (`StockWasmDetected` from a `bad_debt` event) is
+    /// rejected by the notification channel, `catch_up_pool` fails before
+    /// acknowledging the tick so the events cursor stays behind that ledger
+    /// and the next run replays and delivers the alarm.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_keeps_cursor_when_catch_up_alarm_is_rejected_and_delivers_on_retry(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        use crate::notifier::{NotificationChannel, NotifyError};
+
+        struct RejectChannel;
+        impl NotificationChannel for RejectChannel {
+            fn name(&self) -> &'static str {
+                "reject"
+            }
+
+            fn send<'a>(
+                &'a self,
+                _notification: &'a Notification,
+            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+                Box::pin(async { Err(NotifyError::Channel("telegram 500".to_string())) })
+            }
+        }
+
+        let store = Store::from_pool(db);
+        store
+            .set_cursor(
+                &events_cursor(harness::POOL),
+                &Cursor {
+                    ledger: 100,
+                    paging_token: None,
+                },
+            )
+            .await
+            .expect("cursor");
+
+        let topics = [
+            symbol("bad_debt").expect("symbol"),
+            address(harness::USER_ONE).expect("user"),
+            address(USDC).expect("asset"),
+        ];
+        let bad_debt_event = json!({
+            "type": "contract",
+            "ledger": 101,
+            "ledgerClosedAt": "2026-09-05T14:28:07Z",
+            "contractId": harness::POOL,
+            "id": "101-0",
+            "operationIndex": 0,
+            "transactionIndex": 1,
+            "txHash": "cd".repeat(32),
+            "inSuccessfulContractCall": true,
+            "topic": topics.iter().map(|t| to_base64(t).expect("b64")).collect::<Vec<_>>(),
+            "value": to_base64(&i128_val(9_999)).expect("b64"),
+        });
+
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let config = filler_service_config(vec![pool.clone()], true, 0);
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+
+        // Run 1: channel rejects the `StockWasmDetected` alarm -> catch-up
+        // fails and leaves cursor at 100.
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect("getHealth", scan_health(103, 1));
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 103, "cursor": "103-0", "events": [bad_debt_event.clone()]}),
+        );
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let rejecting_instruments = Instruments {
+            metrics: Arc::new(Metrics::new()),
+            notifier: Arc::new(Notifier::new(
+                Box::new(RejectChannel),
+                Duration::from_hours(24),
+            )),
+        };
+        let err = catch_up_pool(
+            &config,
+            &client,
+            &store,
+            &[],
+            &rejecting_instruments,
+            &shutdown,
+            &pool,
+        )
+        .await
+        .expect_err("rejected catch-up alarm must fail before committing cursor");
+        assert!(
+            err.to_string()
+                .contains("failed catch-up notification delivery"),
+            "{err}"
+        );
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(
+            cursor.ledger, 100,
+            "cursor must stay behind the ledger whose alarm failed"
+        );
+
+        // Run 2: channel accepts -> replays ledger 101, delivers the alarm,
+        // and commits cursor 103.
+        let retry_rpc = ScriptedRpc::start().await;
+        retry_rpc.expect("getLatestLedger", scan_latest(103));
+        retry_rpc.expect("getHealth", scan_health(103, 1));
+        retry_rpc.expect("getLatestLedger", scan_latest(103));
+        retry_rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 103, "cursor": "103-0", "events": [bad_debt_event]}),
+        );
+        script_snapshot_bad_debt(&retry_rpc, harness::USER_ONE);
+        let retry_client = RpcClient::new(&retry_rpc.url(), None).expect("client");
+        let (instruments, recording) = recording_instruments();
+        catch_up_pool(
+            &config,
+            &retry_client,
+            &store,
+            &[],
+            &instruments,
+            &shutdown,
+            &pool,
+        )
+        .await
+        .expect("retry succeeds and commits cursor");
+        assert_eq!(retry_rpc.calls("getEvents")[0]["startLedger"], 101);
+        let sent = recording.sent();
+        assert!(
+            sent.iter().any(|note| {
+                note.kind == NotificationKind::StockWasmDetected
+                    && note.account.as_deref() == Some(harness::USER_ONE)
+            }),
+            "replayed bad_debt event must deliver StockWasmDetected: {sent:?}"
+        );
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(cursor.ledger, 103);
+        Ok(())
     }
 
     /// Two sessions cannot both hold the scan-once lock. The second run

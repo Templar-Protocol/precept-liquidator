@@ -507,6 +507,8 @@ struct Inner {
     /// Cooldown persistence writes that failed after delivery succeeded.
     /// Read by one-shot runs separately from channel delivery failures.
     failed_cooldown_writes: AtomicU64,
+    /// Deliveries dropped because every in-flight permit was occupied.
+    dropped_deliveries: AtomicU64,
 }
 
 impl Inner {
@@ -570,6 +572,7 @@ impl Notifier {
                 cooldowns: None,
                 failed_deliveries: AtomicU64::new(0),
                 failed_cooldown_writes: AtomicU64::new(0),
+                dropped_deliveries: AtomicU64::new(0),
             }),
         }
     }
@@ -731,6 +734,9 @@ impl Notifier {
             // Called as an associated function because emitting is the
             // whole of that channel's `send` and this path is not async.
             LogChannel::emit(&notification);
+            self.inner
+                .dropped_deliveries
+                .fetch_add(1, Ordering::Release);
             self.inner.record(notification.kind, DeliveryLabel::Dropped);
             return Delivery::Dropped;
         };
@@ -809,6 +815,12 @@ impl Notifier {
     #[must_use]
     pub fn failed_cooldown_writes(&self) -> u64 {
         self.inner.failed_cooldown_writes.load(Ordering::Acquire)
+    }
+
+    /// How many deliveries were dropped because every in-flight permit was occupied.
+    #[must_use]
+    pub fn dropped_deliveries(&self) -> u64 {
+        self.inner.dropped_deliveries.load(Ordering::Acquire)
     }
 
     /// How many deliveries are in flight: spawned and not yet finished.
