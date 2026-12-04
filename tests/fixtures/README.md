@@ -33,7 +33,7 @@ tests assert (rates, prices, position values), so refresh only when a
 contract upgrade changes a shape, and update the literals in the same
 change. The analytics API this fixture's borrowers were found with,
 `api.blend.templarfi.org`, has been retired, and its Precept successor
-(`https://api.precept.templarfi.org/v1/analytics/state/positions?healthFactorMax=100&poolId=<pool>&limit=5`)
+(`https://api.precept.templarfi.org/v1/analytics/state/positions?poolId=<id>&healthFactorMax=10`)
 lists Precept markets only; for a stock pool like this one,
 `examples/scan_borrowers.rs` finds accounts from the pool's own recent
 events instead.

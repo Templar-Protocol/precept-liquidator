@@ -110,6 +110,17 @@ async fn main() {
                 EXIT_FATAL
             }
         },
+        RunMode::ScanOnce => match Service::scan_once(config, keys).await {
+            Ok(()) => 0,
+            Err(error @ LiquidatorError::Config(_)) => {
+                tracing::error!(%error, "configuration error");
+                EXIT_CONFIG
+            }
+            Err(error) => {
+                tracing::error!(%error, "fatal error");
+                EXIT_FATAL
+            }
+        },
     };
     std::process::exit(exit_code);
 }

@@ -275,6 +275,21 @@ impl Store {
     }
 }
 
+/// One persisted notification cooldown: the last successful delivery of
+/// `(pool, account, kind)`. `account` is empty when the notification names
+/// none. `sent_at` is unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationCooldown {
+    /// The pool the notification was about.
+    pub pool: String,
+    /// The account, or empty when the notification names none.
+    pub account: String,
+    /// [`crate::notifier::NotificationKind::as_str`].
+    pub kind: String,
+    /// Unix seconds of the successful delivery.
+    pub sent_at: i64,
+}
+
 /// A borrower the bot tracks. A row exists only while the account owes
 /// something: the tracker deletes it the moment its liabilities empty, so
 /// the table's size is the number of positions that could be liquidated.
@@ -526,6 +541,60 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.count)
+    }
+
+    /// Every tracked account in `pool`, in account order. What a one-shot
+    /// scan re-values: the row set, not a page of it.
+    pub async fn tracked_accounts(&self, pool: &str) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query!(
+            "SELECT account FROM users WHERE pool = $1 ORDER BY account ASC",
+            pool,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.account).collect())
+    }
+
+    /// Writes the cooldown row for one delivered notification. `account` is
+    /// empty when the notification names none. `sent_at` is unix seconds.
+    pub async fn remember_notification(
+        &self,
+        pool: &str,
+        account: &str,
+        kind: &str,
+        sent_at: i64,
+    ) -> Result<(), StoreError> {
+        sqlx::query!(
+            "INSERT INTO notification_cooldowns (pool, account, kind, sent_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (pool, account, kind)
+             DO UPDATE SET sent_at = EXCLUDED.sent_at",
+            pool,
+            account,
+            kind,
+            sent_at,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every persisted cooldown. The caller drops rows older than its own
+    /// cooldown; this table has one row per `(pool, account, kind)` that
+    /// has ever been delivered, which is the whole set worth reading.
+    pub async fn notification_cooldowns(&self) -> Result<Vec<NotificationCooldown>, StoreError> {
+        let rows = sqlx::query!("SELECT pool, account, kind, sent_at FROM notification_cooldowns",)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| NotificationCooldown {
+                pool: row.pool,
+                account: row.account,
+                kind: row.kind,
+                sent_at: row.sent_at,
+            })
+            .collect())
     }
 
     /// How many of `pool`'s tracked borrowers are unvalued — their health

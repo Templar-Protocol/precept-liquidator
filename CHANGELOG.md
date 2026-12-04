@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `position_approaching` when a borrower's health factor is above
+  `LIQ_HF_THRESHOLD` and at or below `LIQ_WARN_HF_THRESHOLD` (default
+  `1.01`). Its cooldown is separate from `position_eligible`.
+- `RUN_MODE=scan-once`: one alert-only pass that resumes from the stored
+  ledger, re-seeds when that ledger is outside the RPC window, re-values
+  every tracked position, sends alerts and exits. Cooldowns are stored in
+  Postgres and the pass holds an advisory lock.
+
 ## [0.2.0] - 2026-11-12
 
 The first published release. `0.1.0` below was cut but never tagged, so

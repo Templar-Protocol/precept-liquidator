@@ -2,11 +2,14 @@
 //! configured pools, decide and act on what the tracker finds, and shut
 //! down cleanly.
 //!
-//! `Service` has two entry points, matching [`crate::config::RunMode`]:
+//! `Service` has three entry points, matching [`crate::config::RunMode`]:
 //! [`Service::check_config`] reads the chain and pings the store and
 //! reports, writing nothing and following nothing, and [`Service::run`]
 //! additionally migrates the store, seeds it, and follows every configured
-//! pool until a shutdown signal arrives. Both share `validate` and
+//! pool until a shutdown signal arrives. [`Service::scan_once`] catches
+//! each pool up from the stored events cursor, re-values every tracked
+//! position, sends the same alerts and exits; it starts none of the tasks
+//! below, the HTTP server included. All three share `validate` and
 //! `validate_filler`, because a bot that never checked its own
 //! configuration would happily submit against a pool it misread, or start
 //! armed with a filler account that does not exist.
@@ -1411,6 +1414,7 @@ fn auctioneer_cadence_from(config: &ServiceConfig) -> AuctioneerCadence {
 fn auctioneer_config_from(config: &ServiceConfig, signing: &SigningContext) -> AuctioneerConfig {
     AuctioneerConfig {
         liquidation_health_factor: config.liquidation_health_factor,
+        warn_health_factor: config.warn_health_factor,
         target_health_factor: config.target_health_factor,
         plan_iterations: config.plan_iterations,
         dry_run: config.dry_run,
@@ -3120,7 +3124,9 @@ impl Service {
         // it makes is spawned behind its own semaphore rather than awaited
         // in a tick (spec §8).
         let metrics = Arc::new(Metrics::new());
-        let notifier = Arc::new(build_notifier(&config, Arc::clone(&metrics))?);
+        let notifier = build_notifier(&config, Arc::clone(&metrics))?;
+        notifier.restore_cooldowns(&store).await?;
+        let notifier = Arc::new(notifier.with_cooldown_store(store.clone()));
         // The pair every loop that needs both is handed. The pollers and
         // the watchdog take the two `Arc`s themselves: each uses one of
         // them the way its own constructor already spells it.
@@ -3302,6 +3308,357 @@ impl Service {
         // go before the process does.
         finish_run(drain_tasks(tasks, &shutdown_tx).await, &notifier).await
     }
+
+    /// One pass over every configured pool, then exit.
+    ///
+    /// Catches each pool up from the events cursor the last run committed,
+    /// reseeds when that cursor has fallen out of the RPC's retained
+    /// window, re-values every tracked position at the current prices and
+    /// sends the same alerts [`Service::run`] would. Holds a session
+    /// advisory lock for the whole pass so a second execution — a Cloud
+    /// Scheduler tick that overlaps a slow catch-up — exits without
+    /// alerting. Does not start the HTTP server, the auctioneer task, the
+    /// filler, unwind or a submission queue.
+    ///
+    /// # Errors
+    ///
+    /// Configuration (including a second run that could not take the lock,
+    /// and `ALERT_ONLY` unset), or any chain, store or tracker failure.
+    /// A failure exits non-zero so the next scheduled run retries. Alerts
+    /// that were delivered before the failure stay in the cooldown table.
+    pub async fn scan_once(
+        config: ServiceConfig,
+        keys: SigningKeys,
+    ) -> Result<(), LiquidatorError> {
+        refuse_alert_only(
+            config.alert_only,
+            config.dry_run,
+            keys.filler.is_some() || keys.auctioneer.is_some(),
+        )?;
+        if !config.alert_only {
+            return Err(LiquidatorError::Config(
+                "RUN_MODE=scan-once requires ALERT_ONLY=true: it re-values tracked \
+                 positions and sends alerts, and does not start the auctioneer, the \
+                 filler, unwind or a submission queue"
+                    .to_string(),
+            ));
+        }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
+        spawn_shutdown_listener(Arc::clone(&shutdown_tx));
+
+        let store = connect_store(&config).await?;
+        store.migrate().await?;
+        // Dedicated connection, not a checkout from `store`'s pool: a pool
+        // whose max is one would deadlock the rest of this scan on the
+        // lock it is holding.
+        let _lock = hold_scan_lock(config.database_url.expose()).await?;
+
+        let rpc = RpcClient::from_config(&config.chain)?;
+        let (validations, mut warnings) = validate_pools(&rpc, &config.pools, false).await?;
+        let signing = SigningContext::from_config(&config, keys)?;
+        warnings.extend(validate_filler(&rpc, &config, &signing).await?);
+        log_validation(&config, &validations, &warnings);
+
+        let metrics = Arc::new(Metrics::new());
+        let notifier = build_notifier(&config, Arc::clone(&metrics))?;
+        notifier.restore_cooldowns(&store).await?;
+        let notifier = Arc::new(notifier.with_cooldown_store(store.clone()));
+        let instruments = Instruments {
+            metrics,
+            notifier: Arc::clone(&notifier),
+        };
+        if config.http.is_some() {
+            tracing::info!("scan-once does not serve HTTP");
+        }
+
+        let result = scan_pools(&config, &rpc, &store, &signing, &instruments, &shutdown_rx).await;
+        if !notifier.drain(DRAIN_BUDGET).await {
+            tracing::warn!(
+                budget_secs = DRAIN_BUDGET.as_secs(),
+                "notification drain timed out"
+            );
+        }
+        result
+    }
+}
+
+/// Postgres advisory-lock key for [`Service::scan_once`]. Distinct from the
+/// lock sqlx takes while migrating.
+const SCAN_ONCE_LOCK: i64 = 7_310_001;
+
+/// How many poller passes one pool may take to reach chain head. A pass
+/// commits the cursor to the head it read at the start, so a chain that
+/// keeps closing needs more than one; past this the range is not draining
+/// and the job should fail rather than exit 0 short of head.
+const SCAN_ONCE_PASSES: u32 = 8;
+
+/// Takes the scan-once session lock on a new connection. The connection
+/// is the guard: dropping it releases the lock.
+async fn hold_scan_lock(database_url: &str) -> Result<sqlx::PgConnection, LiquidatorError> {
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(database_url)
+        .await
+        .map_err(|error| {
+            LiquidatorError::Config(format!("database: {}", StoreError::Connect(error)))
+        })?;
+    if !try_scan_lock(&mut conn).await? {
+        return Err(LiquidatorError::Config(
+            "scan-once is already running: another execution holds the Postgres advisory lock. \
+             Set the Cloud Run Job parallelism to 1; a run that overruns the schedule is skipped \
+             rather than double-alerting"
+                .to_string(),
+        ));
+    }
+    Ok(conn)
+}
+
+/// `true` when this session acquired [`SCAN_ONCE_LOCK`].
+async fn try_scan_lock(conn: &mut sqlx::PgConnection) -> Result<bool, StoreError> {
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(SCAN_ONCE_LOCK)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(locked)
+}
+
+fn scan_shutdown() -> LiquidatorError {
+    LiquidatorError::Config("shutdown during scan-once; the job will retry".to_string())
+}
+
+async fn scan_pools(
+    config: &ServiceConfig,
+    rpc: &RpcClient,
+    store: &Store,
+    signing: &SigningContext,
+    instruments: &Instruments,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), LiquidatorError> {
+    let seed_sources = build_seed_sources(&config.seed, &config.pools)?;
+    let incomplete = seed_pools_needing_it(
+        rpc,
+        store,
+        &config.pools,
+        &seed_sources,
+        config.refresh_batch,
+        config.poll_interval,
+        shutdown,
+        instruments,
+    )
+    .await?;
+    if !incomplete.is_empty() {
+        let pools: Vec<&str> = incomplete.iter().map(String::as_str).collect();
+        return Err(LiquidatorError::Config(format!(
+            "scan-once could not seed every pool ({}); the job will retry",
+            pools.join(", ")
+        )));
+    }
+    if *shutdown.borrow() {
+        return Err(scan_shutdown());
+    }
+    let names = pool_names(&config.pools);
+    for pool in &config.pools {
+        if *shutdown.borrow() {
+            return Err(scan_shutdown());
+        }
+        catch_up_pool(
+            config,
+            rpc,
+            store,
+            &seed_sources,
+            instruments,
+            shutdown,
+            pool,
+        )
+        .await?;
+        alert_tracked(
+            config,
+            rpc,
+            store,
+            signing,
+            instruments,
+            shutdown,
+            pool,
+            &names,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Drives [`LedgerPoller::poll_once`] until the stored cursor is at or
+/// past chain head. A cursor outside the RPC's retained window is the
+/// poller's own gap: it warns, asks the tracker to reseed, and reads from
+/// the oldest retained ledger.
+async fn catch_up_pool(
+    config: &ServiceConfig,
+    rpc: &RpcClient,
+    store: &Store,
+    seed_sources: &[SeedSource],
+    instruments: &Instruments,
+    shutdown: &watch::Receiver<bool>,
+    pool: &PoolConfig,
+) -> Result<(), LiquidatorError> {
+    let mut poller = LedgerPoller::new(
+        rpc,
+        store,
+        &pool.address,
+        PollerConfig::new(config.poll_interval),
+    )
+    .with_metrics(Arc::clone(&instruments.metrics))
+    .with_notifier(Arc::clone(&instruments.notifier));
+    let (sender, mut receiver) = mpsc::channel(1_024);
+    let tracker = Tracker::new(rpc, store);
+    let mut state = LoopState::default();
+    let cadence = tracker_cadence_from(config);
+    let (tick_tx, _tick_rx) = watch::channel(LedgerTick {
+        sequence: 0,
+        close_time: 0,
+    });
+    for _ in 0..SCAN_ONCE_PASSES {
+        if *shutdown.borrow() {
+            return Err(scan_shutdown());
+        }
+        let tick = drive_poll(
+            &mut poller,
+            &sender,
+            &mut receiver,
+            &tracker,
+            seed_sources,
+            cadence,
+            &mut state,
+            shutdown,
+            instruments,
+            &tick_tx,
+        )
+        .await?;
+        if state.needs_reseed.contains(&pool.address) {
+            return Err(LiquidatorError::Config(format!(
+                "scan-once could not reseed {} after an events gap",
+                pool.address
+            )));
+        }
+        if tick.is_none() && cursor_reached_head(rpc, store, &pool.address).await? {
+            return Ok(());
+        }
+    }
+    tracing::error!(
+        pool = pool.address,
+        passes = SCAN_ONCE_PASSES,
+        "scan-once could not catch this pool up"
+    );
+    let head = rpc.latest_ledger().await?;
+    Err(LiquidatorError::Ledger(
+        crate::ledger::LedgerError::NotApplied {
+            ledger: head.sequence,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_poll(
+    poller: &mut LedgerPoller<'_>,
+    sender: &mpsc::Sender<PollerMessage>,
+    receiver: &mut mpsc::Receiver<PollerMessage>,
+    tracker: &Tracker<'_>,
+    seed_sources: &[SeedSource],
+    cadence: Cadence,
+    state: &mut LoopState,
+    shutdown: &watch::Receiver<bool>,
+    instruments: &Instruments,
+    tick_tx: &watch::Sender<LedgerTick>,
+) -> Result<Option<LedgerTick>, LiquidatorError> {
+    let pass = poller.poll_once(sender);
+    tokio::pin!(pass);
+    loop {
+        tokio::select! {
+            biased;
+            message = receiver.recv() => {
+                let Some(message) = message else {
+                    return Err(LiquidatorError::Ledger(crate::ledger::LedgerError::Closed));
+                };
+                handle_message(
+                    tracker,
+                    seed_sources,
+                    cadence,
+                    state,
+                    shutdown,
+                    instruments,
+                    tick_tx,
+                    message,
+                )
+                .await?;
+            }
+            result = &mut pass => return Ok(result?),
+        }
+    }
+}
+
+async fn cursor_reached_head(
+    rpc: &RpcClient,
+    store: &Store,
+    pool: &str,
+) -> Result<bool, LiquidatorError> {
+    let head = rpc.latest_ledger().await?;
+    let cursor = store.cursor(&events_cursor(pool)).await?;
+    Ok(cursor.is_some_and(|cursor| cursor.ledger >= head.sequence))
+}
+
+/// Re-reads every tracked position and sends the alerts `decide` raises.
+/// Does not call [`Auctioneer::act`].
+#[allow(clippy::too_many_arguments)]
+async fn alert_tracked(
+    config: &ServiceConfig,
+    rpc: &RpcClient,
+    store: &Store,
+    signing: &SigningContext,
+    instruments: &Instruments,
+    shutdown: &watch::Receiver<bool>,
+    pool: &PoolConfig,
+    pool_names: &BTreeMap<String, String>,
+) -> Result<(), LiquidatorError> {
+    let accounts = store.tracked_accounts(&pool.address).await?;
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    let head = rpc.latest_ledger().await?;
+    let tick = LedgerTick {
+        sequence: head.sequence,
+        close_time: head.close_time,
+    };
+    let tracker = Tracker::new(rpc, store);
+    let batch = usize::try_from(config.refresh_batch).unwrap_or(1).max(1);
+    for chunk in accounts.chunks(batch) {
+        if *shutdown.borrow() {
+            return Err(scan_shutdown());
+        }
+        tracker.refresh(&pool.address, chunk, tick).await?;
+    }
+    let accounts = store.tracked_accounts(&pool.address).await?;
+    let auctioneer = Auctioneer::new(rpc, store, auctioneer_config_from(config, signing), None)
+        .with_alerts(
+            Arc::clone(&instruments.notifier),
+            config.chain.network_passphrase.clone(),
+            pool_names.clone(),
+        );
+    for chunk in accounts.chunks(batch) {
+        if *shutdown.borrow() {
+            return Err(scan_shutdown());
+        }
+        let users: Vec<TrackedUser> = chunk
+            .iter()
+            .map(|account| TrackedUser {
+                pool: pool.address.clone(),
+                account: account.clone(),
+                health_factor: None,
+                collateral: BTreeMap::new(),
+                liabilities: BTreeMap::new(),
+                updated_ledger: tick.sequence,
+                recheck_ledger: None,
+            })
+            .collect();
+        auctioneer.decide(&pool.address, &users, tick).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5377,6 +5734,9 @@ mod tests {
     fn auctioneer_config() -> AuctioneerConfig {
         AuctioneerConfig {
             liquidation_health_factor: 9_980_000,
+            // Below both golden fixture health factors; see the same field
+            // on `auctioneer::config`.
+            warn_health_factor: 9_980_001,
             target_health_factor: 10_600_000,
             plan_iterations: 5,
             dry_run: true,
@@ -7891,6 +8251,7 @@ mod tests {
             full_scan_ledgers: 100,
             scan_health_factor: 11_000_000,
             liquidation_health_factor: 9_980_000,
+            warn_health_factor: 9_980_001,
             target_health_factor: 10_600_000,
             oracle_scan_ledgers: 10,
             price_delta_bps: 100,
@@ -8814,5 +9175,152 @@ mod tests {
             1,
             "the held send left before the panic did"
         );
+    }
+
+    fn scan_health(latest: u32, oldest: u32) -> Value {
+        json!({
+            "status": "healthy",
+            "latestLedger": latest,
+            "latestLedgerCloseTime": "1788635204",
+            "oldestLedger": oldest,
+            "oldestLedgerCloseTime": "1787949229",
+            "ledgerRetentionWindow": 120_960
+        })
+    }
+
+    fn scan_latest(sequence: u32) -> Value {
+        json!({
+            "id": "aa",
+            "protocolVersion": 27,
+            "sequence": sequence,
+            "closeTime": "1788645403"
+        })
+    }
+
+    /// The stored cursor is the ledger after which the next pass reads.
+    /// An empty page through chain head commits that head and a second
+    /// pass finds nothing left.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_resumes_from_the_stored_ledger(db: sqlx::PgPool) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        store
+            .set_cursor(
+                &events_cursor(harness::POOL),
+                &Cursor {
+                    ledger: 100,
+                    paging_token: None,
+                },
+            )
+            .await
+            .expect("cursor");
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect("getHealth", scan_health(103, 1));
+        rpc.expect("getHealth", scan_health(103, 1));
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect("getLatestLedger", scan_latest(103));
+        rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 103, "cursor": "103-0", "events": []}),
+        );
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let config = filler_service_config(vec![pool.clone()], true, 0);
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        catch_up_pool(
+            &config,
+            &client,
+            &store,
+            &[],
+            &Instruments::for_tests(),
+            &shutdown,
+            &pool,
+        )
+        .await
+        .expect("caught up");
+        assert_eq!(rpc.calls("getEvents")[0]["startLedger"], 101);
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(cursor.ledger, 103);
+        Ok(())
+    }
+
+    /// A cursor older than the RPC's oldest retained ledger is a gap: the
+    /// poller warns, the tracker reseeds, and ingestion starts at the
+    /// window's edge rather than at the missing cursor.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_reseeds_when_the_cursor_is_outside_the_window(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        store
+            .set_cursor(
+                &events_cursor(harness::POOL),
+                &Cursor {
+                    ledger: 10,
+                    paging_token: None,
+                },
+            )
+            .await
+            .expect("cursor");
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect("getHealth", scan_health(103, 100));
+        rpc.expect("getHealth", scan_health(103, 100));
+        for _ in 0..4 {
+            rpc.expect("getLatestLedger", scan_latest(103));
+        }
+        rpc.expect(
+            "getEvents",
+            json!({"latestLedger": 103, "cursor": "103-0", "events": []}),
+        );
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let config = filler_service_config(vec![pool.clone()], true, 0);
+        let (instruments, recording) = recording_instruments();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        catch_up_pool(
+            &config,
+            &client,
+            &store,
+            &[],
+            &instruments,
+            &shutdown,
+            &pool,
+        )
+        .await
+        .expect("caught up from the window edge");
+        assert_eq!(
+            rpc.calls("getEvents")[0]["startLedger"],
+            100,
+            "ingestion starts at the oldest retained ledger"
+        );
+        assert!(instruments.notifier.drain(DRAIN_BUDGET).await);
+        let sent = recording.sent();
+        assert!(
+            sent.iter()
+                .any(|note| note.kind == NotificationKind::EventGap),
+            "{sent:?}"
+        );
+        let cursor = store
+            .cursor(&events_cursor(harness::POOL))
+            .await
+            .expect("cursor read")
+            .expect("cursor");
+        assert_eq!(cursor.ledger, 103);
+        Ok(())
+    }
+
+    /// Two sessions cannot both hold the scan-once lock. The second run
+    /// exits rather than alerting over the first.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_scan_once_lock_is_exclusive(db: sqlx::PgPool) -> sqlx::Result<()> {
+        let mut first = db.acquire().await?;
+        let mut second = db.acquire().await?;
+        assert!(try_scan_lock(&mut first).await.expect("lock"));
+        assert!(!try_scan_lock(&mut second).await.expect("lock"));
+        Ok(())
     }
 }

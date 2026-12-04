@@ -103,6 +103,16 @@ normal run, through the existing notifier: one message per pool, account
 and `position_eligible`, suppressed for
 `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (default 24).
 
+A borrower above that threshold and at or below
+`LIQ_WARN_HF_THRESHOLD` (default `1.01`) raises `position_approaching`
+instead. The message says the position is approaching liquidation and
+names the pool, the account, the health factor and the warn threshold.
+It is a different kind, so its cooldown is separate: an approaching
+alert does not suppress `position_eligible` when the position later
+crosses `LIQ_HF_THRESHOLD`. A position that is already liquidatable
+raises only `position_eligible`. `LIQ_WARN_HF_THRESHOLD` must sit
+strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`.
+
 `ALERT_ONLY=true` requires `DRY_RUN=true`. If `FILLER_SECRET_KEY` or
 `AUCTIONEER_SECRET_KEY` is set, the process exits `2` and does not start.
 Leave both unset. Do not put either key, the Telegram token, or the RPC
@@ -131,6 +141,57 @@ The message names the pool, the account, the health factor, collateral
 and debt (asset, amount, and the value in the pool oracle's units), and
 a stellar.expert link on mainnet and testnet. Delivery is the existing
 Telegram channel. Without a token and chat id the same text is logged.
+
+To see what the seed will load for a pool:
+
+```bash
+curl "https://api.precept.templarfi.org/v1/analytics/state/positions?poolId=<id>&healthFactorMax=10"
+```
+
+### One-shot scan
+
+`RUN_MODE=scan-once` does one pass and exits, for a Cloud Run Job on a
+schedule. It requires `ALERT_ONLY=true` (and therefore `DRY_RUN=true`
+and no signing key). It does not start the HTTP server, the auctioneer,
+the filler, unwind or a submission queue.
+
+For each pool it resumes event ingestion from the last processed ledger
+in Postgres and catches up to chain head. A new pool, or one with no
+cursor, is seeded from the analytics API or the seed file. A cursor
+that has fallen outside the RPC's retained window is logged as a
+warning and the pool is re-seeded, then ingestion continues from the
+oldest retained ledger. Every tracked position is re-valued at current
+prices, the alerts above are sent, and the process exits `0`. A failure
+exits non-zero. Cooldowns are stored in Postgres, so a later run does
+not repeat an alert that is still inside
+`FAILURE_NOTIFICATION_COOLDOWN_HOURS`.
+
+The process holds a Postgres advisory lock for the pass. A second
+execution exits `2` without alerting. Set the job's parallelism to 1 as
+well: a catch-up that overruns the schedule is skipped rather than
+double-alerting.
+
+```bash
+gcloud run jobs deploy precept-liquidator-scan \
+  --image ghcr.io/templar-protocol/precept-liquidator:0.2.0 \
+  --region REGION \
+  --tasks 1 \
+  --parallelism 1 \
+  --set-env-vars RUN_MODE=scan-once,ALERT_ONLY=true,DRY_RUN=true,NETWORK=mainnet,RPC_URL=https://mainnet.sorobanrpc.com,TELEGRAM_CHAT_ID=CHAT \
+  --set-secrets DATABASE_URL=DATABASE_URL:latest,RPC_API_KEY=RPC_API_KEY:latest,TELEGRAM_BOT_TOKEN=TELEGRAM_BOT_TOKEN:latest
+
+gcloud scheduler jobs create http precept-liquidator-scan \
+  --location REGION \
+  --schedule "*/5 * * * *" \
+  --uri "https://REGION-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/PROJECT/jobs/precept-liquidator-scan:run" \
+  --http-method POST \
+  --oauth-service-account-email SCHEDULER_SA
+```
+
+No signing key is set. `POOLS_FILE` or `POOLS_TOML` is still required;
+mount the pools file or pass `POOLS_TOML` in `--set-env-vars`. The image
+tag is the published release. The scheduler service account needs
+permission to run the job.
 
 ## Quickstart
 

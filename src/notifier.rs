@@ -7,10 +7,13 @@
 //! a cooldown, a bounded in-flight semaphore, and `drain()` on every exit
 //! path." This module is the trait, the dedup, the semaphore, `drain()` and
 //! a log-only channel. [`NotificationKind`] lists every kind that section
-//! names, plus [`NotificationKind::PositionEligible`]: a borrower at or
-//! below the liquidation threshold. That kind uses this module's existing
-//! `notify`, dedup and [`crate::notifier::telegram::format_text`]; it does
-//! not add a channel.
+//! names, plus [`NotificationKind::PositionEligible`] (a borrower at or
+//! below the liquidation threshold) and
+//! [`NotificationKind::PositionApproaching`] (above that threshold and at
+//! or below the warn threshold). Both use this module's existing `notify`,
+//! dedup and [`crate::notifier::telegram::format_text`]; neither adds a
+//! channel. A configured store persists a successful delivery so the
+//! cooldown holds across process runs.
 //!
 //! Spec §8: "Notifier and metrics failures never affect trading" —
 //! [`Notifier::notify`] therefore returns no `Result`, **and does not
@@ -49,6 +52,7 @@ use tokio::sync::Semaphore;
 
 use crate::config::NetworkName;
 use crate::metrics::{DeliveryLabel, Metrics};
+use crate::store::{NotificationCooldown, Store, StoreError};
 
 /// The Telegram [`NotificationChannel`]: `sendMessage` for delivery, `getMe`
 /// to verify credentials at startup.
@@ -114,6 +118,12 @@ pub enum NotificationKind {
     /// decision and from the alert-only watch, both through
     /// [`Notifier::notify`].
     PositionEligible,
+    /// A borrower's health factor is above `LIQ_HF_THRESHOLD` and at or
+    /// below `LIQ_WARN_HF_THRESHOLD`. A different kind from
+    /// [`Self::PositionEligible`], so the two cooldowns are independent:
+    /// an approaching alert does not suppress the liquidatable one when
+    /// the position crosses the liquidation threshold.
+    PositionApproaching,
 }
 
 impl NotificationKind {
@@ -135,7 +145,31 @@ impl NotificationKind {
             Self::StockWasmDetected => "stock_wasm_detected",
             Self::ReserveUnpriced => "reserve_unpriced",
             Self::PositionEligible => "position_eligible",
+            Self::PositionApproaching => "position_approaching",
         }
+    }
+
+    /// The kind `label` was written as, or `None` when it is not one this
+    /// crate emits. A persisted cooldown from a newer or older build is
+    /// skipped rather than failing the restore.
+    fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "auction_created" => Self::AuctionCreated,
+            "bad_debt_reported" => Self::BadDebtReported,
+            "fill_confirmed" => Self::FillConfirmed,
+            "fill_failed" => Self::FillFailed,
+            "submission_dropped" => Self::SubmissionDropped,
+            "unwind_leftovers" => Self::UnwindLeftovers,
+            "poller_stalled" => Self::PollerStalled,
+            "rpc_failing" => Self::RpcFailing,
+            "event_gap" => Self::EventGap,
+            "unfunded_fill" => Self::UnfundedFill,
+            "stock_wasm_detected" => Self::StockWasmDetected,
+            "reserve_unpriced" => Self::ReserveUnpriced,
+            "position_eligible" => Self::PositionEligible,
+            "position_approaching" => Self::PositionApproaching,
+            _ => return None,
+        })
     }
 }
 
@@ -205,6 +239,29 @@ pub(crate) fn position_eligible_message(
         text.push_str(&link);
         text.push('\n');
     }
+    text
+}
+
+/// The body of an approaching-liquidation alert. The same position text as
+/// [`position_eligible_message`], under a line that names the band and the
+/// warn threshold. Pool and account are printed by
+/// [`crate::notifier::telegram::format_text`]; the market name, when the
+/// pools file set one, is in the position text.
+#[must_use]
+pub(crate) fn position_approaching_message(
+    market: Option<&str>,
+    account: &str,
+    position: &EligiblePosition,
+    passphrase: &str,
+    threshold: i128,
+) -> String {
+    let mut text = format!(
+        "approaching liquidation: health factor at or below {}\n",
+        render_scaled(threshold, 7)
+    );
+    text.push_str(&position_eligible_message(
+        market, account, position, passphrase,
+    ));
     text
 }
 
@@ -432,6 +489,9 @@ struct Inner {
     recent: Mutex<Recent>,
     permits: Arc<Semaphore>,
     metrics: Option<Arc<Metrics>>,
+    /// Where a successful delivery is recorded so a later process honours
+    /// the same cooldown. `None` until [`Notifier::with_cooldown_store`].
+    cooldowns: Option<Store>,
 }
 
 impl Inner {
@@ -492,8 +552,72 @@ impl Notifier {
                 recent: Mutex::new(BTreeMap::new()),
                 permits: Arc::new(Semaphore::new(NOTIFY_IN_FLIGHT)),
                 metrics: None,
+                cooldowns: None,
             }),
         }
+    }
+
+    /// Records a successful delivery in `store`, and is what
+    /// [`Notifier::restore_cooldowns`] reads back. A builder step, like
+    /// [`Notifier::with_metrics`]: it must be called before any
+    /// [`Notifier::notify`], because a delivery task holds an `Arc` to the
+    /// same state.
+    #[must_use]
+    pub fn with_cooldown_store(mut self, store: Store) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.cooldowns = Some(store);
+        } else {
+            tracing::error!(
+                "with_cooldown_store after a notification was already spawned; cooldowns are not \
+                 persisted"
+            );
+        }
+        self
+    }
+
+    /// Loads cooldown rows newer than this notifier's cooldown into the
+    /// in-memory dedup map, so a process that just started suppresses a
+    /// notification the previous one already delivered.
+    ///
+    /// # Errors
+    ///
+    /// A store read failure. The caller treats that as fatal: alerting
+    /// without knowing what was already sent would repeat every position.
+    pub async fn restore_cooldowns(&self, store: &Store) -> Result<(), StoreError> {
+        let rows = store.notification_cooldowns().await?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let instant_now = Instant::now();
+        let mut recent = lock(&self.inner.recent);
+        for NotificationCooldown {
+            pool,
+            account,
+            kind,
+            sent_at,
+        } in rows
+        {
+            let Some(kind) = NotificationKind::from_label(&kind) else {
+                continue;
+            };
+            let sent = u64::try_from(sent_at).unwrap_or(0);
+            let age = now_unix.saturating_sub(Duration::from_secs(sent));
+            if age >= self.inner.cooldown {
+                continue;
+            }
+            // `Instant` cannot represent a time before the monotonic clock
+            // started. Falling back to `instant_now` keeps the row inside
+            // the cooldown — a repeat is suppressed, which is the safe
+            // direction — rather than alerting again.
+            let at = instant_now.checked_sub(age).unwrap_or(instant_now);
+            let account = if account.is_empty() {
+                None
+            } else {
+                Some(account)
+            };
+            recent.insert((pool, account, kind), at);
+        }
+        Ok(())
     }
 
     /// A [`Notifier`] over [`LogChannel`], with no [`Metrics`] recorder
@@ -613,6 +737,29 @@ impl Notifier {
                 // nothing else, so it has no failure to report.
                 let _ = inner.fallback.send(&notification).await;
                 inner.record(notification.kind, DeliveryLabel::Failed);
+            } else if let Some(store) = &inner.cooldowns {
+                let account = notification.account.clone().unwrap_or_default();
+                let sent_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let sent_at = i64::try_from(sent_at).unwrap_or(i64::MAX);
+                if let Err(error) = store
+                    .remember_notification(
+                        &notification.pool,
+                        &account,
+                        notification.kind.as_str(),
+                        sent_at,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %error,
+                        kind = notification.kind.as_str(),
+                        pool = %notification.pool,
+                        "could not persist the notification cooldown"
+                    );
+                }
             }
         });
         self.inner.record(kind, DeliveryLabel::Queued);
@@ -957,6 +1104,10 @@ mod tests {
             NotificationKind::PositionEligible.as_str(),
             "position_eligible"
         );
+        assert_eq!(
+            NotificationKind::PositionApproaching.as_str(),
+            "position_approaching"
+        );
     }
 
     fn sample_position() -> EligiblePosition {
@@ -1090,5 +1241,109 @@ mod tests {
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(sent[0].account.as_deref(), Some("a"));
         assert_eq!(sent[1].account.as_deref(), Some("b"));
+    }
+
+    /// The approaching alert is its own kind, so its cooldown does not
+    /// suppress the liquidatable alert for the same account, and the
+    /// reverse is also true.
+    #[tokio::test]
+    async fn approaching_and_eligible_alerts_do_not_share_a_cooldown() {
+        let recording = Arc::new(RecordingChannel::new(false));
+        let notifier = Notifier::new(Box::new(Arc::clone(&recording)), Duration::from_hours(24));
+        let note = |kind| Notification {
+            kind,
+            severity: Severity::High,
+            pool: "CPOOL".to_string(),
+            account: Some("acct".to_string()),
+            message: "m".to_string(),
+        };
+        assert_eq!(
+            notifier.notify(note(NotificationKind::PositionApproaching)),
+            Delivery::Queued
+        );
+        assert_eq!(
+            notifier.notify(note(NotificationKind::PositionEligible)),
+            Delivery::Queued,
+            "crossing into liquidatable still alerts"
+        );
+        assert_eq!(
+            notifier.notify(note(NotificationKind::PositionApproaching)),
+            Delivery::Deduplicated
+        );
+        assert_eq!(
+            notifier.notify(note(NotificationKind::PositionEligible)),
+            Delivery::Deduplicated
+        );
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = recording.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].kind, NotificationKind::PositionApproaching);
+        assert_eq!(sent[1].kind, NotificationKind::PositionEligible);
+    }
+
+    #[test]
+    fn an_approaching_message_names_the_band_the_threshold_and_the_position() {
+        let position = sample_position();
+        let account = "GACCOUNT";
+        let body = position_approaching_message(
+            Some("USPC/USDC"),
+            account,
+            &position,
+            NetworkName::Mainnet.passphrase(),
+            10_100_000,
+        );
+        assert!(body.contains("approaching liquidation"), "{body}");
+        assert!(body.contains("health factor at or below 1.01"), "{body}");
+        assert!(body.contains("market: USPC/USDC"), "{body}");
+        assert!(body.contains("health factor: 0.998"), "{body}");
+        let text = telegram::format_text(&Notification {
+            kind: NotificationKind::PositionApproaching,
+            severity: Severity::Medium,
+            pool: "CPOOL".to_string(),
+            account: Some(account.to_string()),
+            message: body,
+        });
+        assert!(text.contains("position_approaching"), "{text}");
+        assert!(text.contains("pool: CPOOL"), "{text}");
+        assert!(text.contains(&format!("account: {account}")), "{text}");
+        assert!(text.contains("approaching liquidation"), "{text}");
+        assert!(text.contains("1.01"), "{text}");
+    }
+
+    /// A cooldown written by one process suppresses that kind in the next,
+    /// and leaves the other kind free to send.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_persisted_cooldown_holds_across_notifiers(db: sqlx::PgPool) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let recording = Arc::new(RecordingChannel::new(false));
+        let notifier = Notifier::new(Box::new(Arc::clone(&recording)), Duration::from_hours(24))
+            .with_cooldown_store(store.clone());
+        let note = |kind| Notification {
+            kind,
+            severity: Severity::Medium,
+            pool: "CPOOL".to_string(),
+            account: Some("acct".to_string()),
+            message: "m".to_string(),
+        };
+        assert_eq!(
+            notifier.notify(note(NotificationKind::PositionApproaching)),
+            Delivery::Queued
+        );
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+
+        let again = Notifier::new(Box::new(LogChannel), Duration::from_hours(24));
+        again.restore_cooldowns(&store).await.expect("restore");
+        assert_eq!(
+            again.notify(note(NotificationKind::PositionApproaching)),
+            Delivery::Deduplicated,
+            "the previous run's approaching alert is still inside the cooldown"
+        );
+        assert_eq!(
+            again.notify(note(NotificationKind::PositionEligible)),
+            Delivery::Queued,
+            "the liquidatable kind has its own cooldown"
+        );
+        assert!(again.drain(Duration::from_secs(2)).await);
+        Ok(())
     }
 }

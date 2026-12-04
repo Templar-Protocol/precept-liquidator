@@ -401,6 +401,42 @@ fn covers(list: &[String], assets: &[&str]) -> bool {
             .all(|asset| list.iter().any(|entry| entry == asset))
 }
 
+/// The three health-factor bands share two comparisons no single parser
+/// can see. The full scan flags borrowers strictly below
+/// `SCAN_HF_THRESHOLD`. Liquidation is at or below `LIQ_HF_THRESHOLD`,
+/// and the approaching band is strictly above that and at or below
+/// `LIQ_WARN_HF_THRESHOLD`. A neighbour that lands on the wrong side of
+/// either line names borrowers the scan never flags, or an empty band.
+fn check_health_bands(args: &Args) -> Result<(), LiquidatorError> {
+    if args.liq_hf_threshold >= args.scan_hf_threshold {
+        return Err(LiquidatorError::Config(
+            "LIQ_HF_THRESHOLD is at or above SCAN_HF_THRESHOLD: the full scan only \
+             flags borrowers strictly below SCAN_HF_THRESHOLD, so a liquidation \
+             threshold at or above it names borrowers nothing ever flags for a \
+             decision"
+                .to_string(),
+        ));
+    }
+    if args.liq_warn_hf_threshold <= args.liq_hf_threshold {
+        return Err(LiquidatorError::Config(
+            "LIQ_WARN_HF_THRESHOLD is at or below LIQ_HF_THRESHOLD: the approaching \
+             band is the health factors strictly above the liquidation threshold \
+             and at or below the warn threshold, so a warn threshold at or below \
+             the liquidation threshold names an empty band"
+                .to_string(),
+        ));
+    }
+    if args.liq_warn_hf_threshold >= args.scan_hf_threshold {
+        return Err(LiquidatorError::Config(
+            "LIQ_WARN_HF_THRESHOLD is at or above SCAN_HF_THRESHOLD: the full scan \
+             only flags borrowers strictly below SCAN_HF_THRESHOLD, so a warn \
+             threshold at or above it names borrowers nothing ever flags"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// What the binary does when it starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum RunMode {
@@ -408,6 +444,11 @@ pub enum RunMode {
     Loop,
     /// Validate the configuration, print it redacted, and exit.
     CheckConfig,
+    /// Catch each pool up from its stored cursor, re-value every tracked
+    /// position, send alerts, and exit. Requires `ALERT_ONLY=true`. Does
+    /// not start the HTTP server, the auctioneer, the filler, unwind or a
+    /// submission queue.
+    ScanOnce,
 }
 
 /// Where the tracker gets its initial user set.
@@ -554,6 +595,11 @@ pub struct ServiceConfig {
     /// The health factor at or below which a borrower is liquidatable, 7
     /// decimals.
     pub liquidation_health_factor: i128,
+    /// The health factor at or below which a borrower above
+    /// [`Self::liquidation_health_factor`] is approaching liquidation, 7
+    /// decimals. Strictly above the liquidation threshold and strictly
+    /// below [`Self::scan_health_factor`].
+    pub warn_health_factor: i128,
     /// The health factor a liquidation aims to leave the borrower at, 7
     /// decimals.
     pub target_health_factor: i128,
@@ -778,6 +824,16 @@ pub struct Args {
     /// lands.
     #[arg(long, env = "LIQ_HF_THRESHOLD", default_value = "0.998")]
     pub liq_hf_threshold: Decimal7,
+
+    /// The health factor at or below which a borrower who is not yet
+    /// liquidatable raises `position_approaching`.
+    ///
+    /// Strictly above `LIQ_HF_THRESHOLD`, so the two bands do not overlap,
+    /// and strictly below `SCAN_HF_THRESHOLD`: the full scan flags
+    /// borrowers strictly below that threshold, and a warn threshold at or
+    /// above it would name a band the scan never flags.
+    #[arg(long, env = "LIQ_WARN_HF_THRESHOLD", default_value = "1.01")]
+    pub liq_warn_hf_threshold: Decimal7,
 
     /// The health factor a liquidation aims to leave the borrower at.
     ///
@@ -1135,21 +1191,12 @@ impl Args {
                 ))
             }
         };
-        // `TARGET_HF` is bounded by its own value parser; this one is a
-        // relation between two knobs, which no single parser can see. The
-        // full scan flags borrowers *strictly* below `SCAN_HF_THRESHOLD`
-        // and the auctioneer judges borrowers *at or* below
-        // `LIQ_HF_THRESHOLD`, so the liquidation threshold must sit
-        // strictly below the scan threshold: at equality, a borrower
-        // exactly on it is liquidatable but is never flagged by the scan,
-        // and above it a whole band is — reachable only through an event
-        // or a price move, and silently.
-        if self.liq_hf_threshold >= self.scan_hf_threshold {
+        check_health_bands(self)?;
+        if self.run_mode == RunMode::ScanOnce && !self.alert_only {
             return Err(LiquidatorError::Config(
-                "LIQ_HF_THRESHOLD is at or above SCAN_HF_THRESHOLD: the full scan only \
-                 flags borrowers strictly below SCAN_HF_THRESHOLD, so a liquidation \
-                 threshold at or above it names borrowers nothing ever flags for a \
-                 decision"
+                "RUN_MODE=scan-once requires ALERT_ONLY=true: it re-values tracked \
+                 positions and sends alerts, and does not start the auctioneer, the \
+                 filler, unwind or a submission queue"
                     .to_string(),
             ));
         }
@@ -1173,6 +1220,7 @@ impl Args {
             full_scan_ledgers: self.full_scan_ledgers,
             scan_health_factor: self.scan_hf_threshold.get(),
             liquidation_health_factor: self.liq_hf_threshold.get(),
+            warn_health_factor: self.liq_warn_hf_threshold.get(),
             target_health_factor: self.target_hf.get(),
             oracle_scan_ledgers: self.oracle_scan_ledgers,
             price_delta_bps: self.price_delta_bps,
@@ -2082,6 +2130,11 @@ supported_lot = ["*"]
             "LIQ_HF_THRESHOLD defaults to 0.998"
         );
         assert_eq!(
+            args.liq_warn_hf_threshold.get(),
+            10_100_000,
+            "LIQ_WARN_HF_THRESHOLD defaults to 1.01"
+        );
+        assert_eq!(
             args.target_hf.get(),
             10_600_000,
             "TARGET_HF defaults to 1.06"
@@ -2212,6 +2265,69 @@ supported_lot = ["*"]
             .service_with_secrets(Some("postgres://x".to_string()), None, None)
             .expect_err("equality refused");
         assert!(error.to_string().contains("at or above"), "{error}");
+    }
+
+    /// The warn band is the open interval above the liquidation threshold
+    /// and at or below the warn threshold, and the full scan only flags
+    /// strictly below the scan threshold. Either boundary equal to a
+    /// neighbour is an empty or unreachable band.
+    #[test]
+    fn a_warn_threshold_outside_the_liquidation_and_scan_band_is_refused() {
+        assert_clean_environment();
+        let below = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--liq-hf-threshold",
+            "0.998",
+            "--liq-warn-hf-threshold",
+            "0.998",
+        ]);
+        let error = below
+            .service_with_secrets(Some("postgres://x".to_string()), None, None)
+            .expect_err("warn at the liquidation threshold is refused");
+        assert!(
+            error.to_string().contains("LIQ_WARN_HF_THRESHOLD"),
+            "{error}"
+        );
+
+        let above_scan = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--scan-hf-threshold",
+            "1.2",
+            "--liq-warn-hf-threshold",
+            "1.2",
+        ]);
+        let error = above_scan
+            .service_with_secrets(Some("postgres://x".to_string()), None, None)
+            .expect_err("warn at the scan threshold is refused");
+        assert!(error.to_string().contains("SCAN_HF_THRESHOLD"), "{error}");
+
+        let scan_once = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--run-mode",
+            "scan-once",
+        ]);
+        let error = scan_once
+            .service_with_secrets(Some("postgres://x".to_string()), None, None)
+            .expect_err("scan-once without ALERT_ONLY is refused");
+        assert!(error.to_string().contains("ALERT_ONLY"), "{error}");
     }
 
     /// The auctioneer's key is environment-only, like every other secret: a

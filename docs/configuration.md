@@ -36,7 +36,7 @@ also works as a bare command-line switch: `--dry-run` alone means `true`.
 | Variable | Default | Constraint |
 |---|---|---|
 | `DRY_RUN` | `true` | Only `true` or `false` (exact match) parses. `false` requires `FILLER_SECRET_KEY` to be set. |
-| `ALERT_ONLY` | `false` | Only `true` or `false`. `true` requires `DRY_RUN=true` and refuses `FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY`. The auctioneer, filler, unwind and submission queues are not started. A borrower at or below `LIQ_HF_THRESHOLD` raises `position_eligible` through the existing notifier, in this mode and in a normal run. |
+| `ALERT_ONLY` | `false` | Only `true` or `false`. `true` requires `DRY_RUN=true` and refuses `FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY`. The auctioneer, filler, unwind and submission queues are not started. A borrower at or below `LIQ_HF_THRESHOLD` raises `position_eligible`, and one above that and at or below `LIQ_WARN_HF_THRESHOLD` raises `position_approaching`, through the existing notifier, in this mode and in a normal run. The two kinds do not share a cooldown. |
 | `FILLER_SECRET_KEY` | unset | Secret, read from the environment only — never a `clap` argument, so it never appears in argv. Parsed at startup whether or not it signs anything. |
 | `AUCTIONEER_SECRET_KEY` | unset | Secret, same as above. Unset, the auctioneer signs with `FILLER_SECRET_KEY` instead, through the one submission queue that key needs. |
 | `STARTUP_DELAY_LEDGERS` | `0` | Ledgers the chain must advance past the first tick a task sees before that task submits anything. The auctioneer and the filler each count their own. |
@@ -185,6 +185,7 @@ which waits for the ledger the bid is gone) or `earliest-profitable`
 | `FULL_SCAN_LEDGERS` | `1200` | How often the full scan reports the least healthy borrowers, in ledgers. At least 1. |
 | `SCAN_HF_THRESHOLD` | `1.2` | The health factor the full scan reports below (strictly). Must sit strictly above `LIQ_HF_THRESHOLD` (see below). |
 | `LIQ_HF_THRESHOLD` | `0.998` | The health factor at or below which a borrower is liquidatable. Below the contract's own strict threshold of `1.0` on purpose, to absorb rounding and the interest accrued between planning and execution. |
+| `LIQ_WARN_HF_THRESHOLD` | `1.01` | The health factor at or below which a borrower who is not yet liquidatable raises `position_approaching`. Strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`. |
 | `SEED_URL` | `https://api.precept.templarfi.org` | The analytics API the tracker seeds its initial tracked-user set from — Precept's public one by default, which lists mainnet markets only, refreshed hourly. An empty value disables it, leaving `SEED_FILE` and any pool's `seed_file` (if set) as the seed sources. |
 | `SEED_HF_MAX` | `10` | Only accounts at or below this health factor are seeded. |
 | `SEED_FILE` | unset | Path to a static file of pool-to-account lists; supplements or substitutes `SEED_URL`. |
@@ -198,6 +199,9 @@ The two equal is refused with `LIQ_HF_THRESHOLD is at or above
 SCAN_HF_THRESHOLD: the full scan only flags borrowers strictly below
 SCAN_HF_THRESHOLD, so a liquidation threshold at or above it names
 borrowers nothing ever flags for a decision`.
+`LIQ_WARN_HF_THRESHOLD` is checked the same way against both neighbours:
+at or below `LIQ_HF_THRESHOLD` the approaching band is empty, and at or
+above `SCAN_HF_THRESHOLD` the full scan never flags it.
 
 `SEED_FILE`, when given, is TOML: one `[accounts]` table mapping pool
 address to a list of account addresses to seed for that pool
@@ -264,7 +268,7 @@ every wallet balance on every tick.
 
 | Variable | Default | Constraint |
 |---|---|---|
-| `RUN_MODE` | `loop` | `loop` (follow the configured pools until shut down) or `check-config` (validate everything, print it redacted, and exit). |
+| `RUN_MODE` | `loop` | `loop` (follow the configured pools until shut down), `check-config` (validate everything, print it redacted, and exit), or `scan-once` (catch each pool up from the stored ledger, re-value every tracked position, send alerts, and exit). `scan-once` requires `ALERT_ONLY=true`. It does not start the HTTP server, the auctioneer, the filler, unwind or a submission queue, and it holds a Postgres advisory lock so a second execution does not alert. |
 | `LOG_FORMAT` | `text` | `text` for a terminal, `json` for a log shipper (one JSON object per line). |
 | `RUST_LOG` | `info,precept_liquidator=debug` in the image; unset outside it | Not a `clap` argument — read by `tracing_subscriber`'s `EnvFilter` in `src/main.rs`. The image sets it with `ENV` (and `docker-compose.yml` sets the same value); unset or invalid, the bot falls back to that same filter. Set but empty, it is a filter with no directives and the bot logs nothing at all, a startup error included. |
 | `PORT` | unset | Turns the `/healthz`, `/livez` and `/metrics` server on. Wins over `HTTP_PORT` when both are set — this is the variable a platform such as Cloud Run injects. |
