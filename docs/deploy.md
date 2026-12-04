@@ -183,10 +183,60 @@ and unwind are not started, and no submission queue is spawned. The
 poller and tracker still run. A borrower whose health factor is at or
 below `LIQ_HF_THRESHOLD` raises `position_eligible` through the same
 Telegram notifier a normal run uses — one message per pool, account and
-kind, on `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (24 by default). That
-alert also fires from a normal run. The README's alert-only section is
+kind, on `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (24 by default). A
+borrower above that and at or below `LIQ_WARN_HF_THRESHOLD` (default
+`1.01`) raises `position_approaching` instead, on its own cooldown, so
+the liquidatable alert still fires when the position crosses. That
+pair also fires from a normal run. The README's alert-only section is
 the runbook: token and chat id, RPC key, `ALERT_ONLY`, `DRY_RUN`, and
 the pools file.
+
+What the analytics seed will load for a pool:
+
+```bash
+curl "https://api.precept.templarfi.org/v1/analytics/state/positions?poolId=<id>&healthFactorMax=10"
+```
+
+#### Cloud Run Job
+
+`RUN_MODE=scan-once` is the same watch as one shot: catch each pool up
+from the stored ledger, seed a pool that has no cursor, re-seed and warn
+when that ledger is outside the RPC's retention window, re-value every
+tracked position, send the alerts and exit `0`. A failure exits
+non-zero. It does not serve HTTP and does not start the auctioneer, the
+filler, unwind or a submission queue. It requires `ALERT_ONLY=true`.
+Cooldowns live in Postgres, so they hold across runs. The process also
+takes a Postgres advisory lock, so an overlapping execution exits `2`
+without alerting. Set `--parallelism 1` as well; parallelism limits
+tasks within one execution rather than across scheduled executions, and
+Cloud Run's default `--max-retries` (3) may still run a full scan once
+the first pass finishes (persisted cooldowns keep it from repeating
+alerts still inside their window; pass `--max-retries 0` if a late scan
+is unacceptable, noting that also disables retries on scan failures).
+
+```bash
+gcloud run jobs deploy precept-liquidator-scan \
+  --image ghcr.io/templar-protocol/precept-liquidator:<version> \
+  --region REGION \
+  --tasks 1 \
+  --parallelism 1 \
+  --set-env-vars RUN_MODE=scan-once,ALERT_ONLY=true,DRY_RUN=true,NETWORK=mainnet,RPC_URL=https://mainnet.sorobanrpc.com,TELEGRAM_CHAT_ID=CHAT \
+  --set-secrets DATABASE_URL=DATABASE_URL:latest,TELEGRAM_BOT_TOKEN=TELEGRAM_BOT_TOKEN:latest
+
+gcloud scheduler jobs create http precept-liquidator-scan \
+  --location REGION \
+  --schedule "*/5 * * * *" \
+  --uri "https://REGION-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/PROJECT/jobs/precept-liquidator-scan:run" \
+  --http-method POST \
+  --oauth-service-account-email SCHEDULER_SA
+```
+
+No signing key. Mount `POOLS_FILE` or set `POOLS_TOML`. For a keyed RPC
+provider, also set `RPC_API_KEY_HEADER` in `--set-env-vars` together
+with `RPC_API_KEY=RPC_API_KEY:latest` in `--set-secrets` (setting one
+without the other fails startup). Pin `<version>` to a release tag built
+with `scan-once` (post-`0.2.0`, see `CHANGELOG.md`) or your own built
+image tag — `:0.2.0` predates `scan-once`.
 
 ## 5. Arm it
 

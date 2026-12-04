@@ -33,6 +33,14 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`format_text`] truncates to this on a char boundary, never a byte one.
 pub const MAX_TEXT: usize = 4096;
 
+/// Maximum number of retries on Telegram `429 Too Many Requests` when
+/// pacing is enabled.
+const MAX_429_RETRIES: usize = 2;
+
+/// Cap on a single `parameters.retry_after` sleep so a huge Telegram backoff
+/// cannot stall a bounded one-shot run past its drain budget.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+
 /// Telegram's envelope around every Bot API method: `ok` says whether the
 /// call succeeded, and `description` is the only piece of a failure this
 /// channel ever repeats back — never the body it came in, which is not
@@ -41,6 +49,14 @@ pub const MAX_TEXT: usize = 4096;
 struct TelegramReply {
     ok: bool,
     description: Option<String>,
+    parameters: Option<TelegramParameters>,
+}
+
+/// Optional `parameters` object on a Telegram error reply (used for `429`
+/// `retry_after`).
+#[derive(Debug, Deserialize)]
+struct TelegramParameters {
+    retry_after: Option<u64>,
 }
 
 /// `getMe`'s own reply shape: [`TelegramReply`]'s fields plus the bot's
@@ -60,15 +76,20 @@ struct GetMeResult {
 
 /// Delivers notifications to one Telegram chat through a bot token.
 ///
-/// Holds **wallet-adjacent nothing**: no state but the HTTP client and the
-/// three values every call needs. [`Debug`] prints only `base` and
-/// `chat_id` — the token is never rendered, through `Debug` or otherwise;
-/// see the invariant on [`Secret`].
+/// Holds **wallet-adjacent nothing**: no state but the HTTP client, the
+/// three values every call needs, and optional per-chat send pacing.
+/// [`Debug`] prints only `base` and `chat_id` — the token is never
+/// rendered, through `Debug` or otherwise; see the invariant on [`Secret`].
 pub struct TelegramChannel {
     client: reqwest::Client,
     base: String,
     token: Secret,
     chat_id: String,
+    /// When non-zero, serializes `sendMessage` calls to this chat with at
+    /// least this spacing and retries bounded `429` `retry_after` responses.
+    /// Zero in the continuous trading loop so it never waits on Telegram.
+    min_interval: Duration,
+    next_send: tokio::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl std::fmt::Debug for TelegramChannel {
@@ -99,6 +120,8 @@ impl TelegramChannel {
             base: TELEGRAM_API.to_string(),
             token,
             chat_id,
+            min_interval: Duration::ZERO,
+            next_send: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -107,6 +130,17 @@ impl TelegramChannel {
     #[must_use]
     pub fn with_base_url(mut self, base: impl Into<String>) -> Self {
         self.base = base.into();
+        self
+    }
+
+    /// Serializes `sendMessage` calls to this chat with at least
+    /// `min_interval` between sends and retries bounded `429` `retry_after`
+    /// responses. Used by one-shot scans to stay inside Telegram's per-chat
+    /// rate limits during multi-position bursts without affecting the
+    /// continuous trading path.
+    #[must_use]
+    pub fn with_pacing(mut self, min_interval: Duration) -> Self {
+        self.min_interval = min_interval;
         self
     }
 
@@ -146,13 +180,51 @@ impl TelegramChannel {
             "text": text,
             "disable_web_page_preview": true,
         });
-        let (status, raw) = self.call("sendMessage", Some(&body)).await?;
-        let reply: TelegramReply = parse_reply(status, &raw)?;
-        if status.is_success() && reply.ok {
-            Ok(())
-        } else {
-            Err(refusal(status, reply.description.as_deref()))
+        if self.min_interval.is_zero() {
+            let (status, raw) = self.call("sendMessage", Some(&body)).await?;
+            let reply: TelegramReply = parse_reply(status, &raw)?;
+            return if status.is_success() && reply.ok {
+                Ok(())
+            } else {
+                Err(refusal(status, reply.description.as_deref()))
+            };
         }
+
+        let mut next_send = self.next_send.lock().await;
+        for attempt in 0..=MAX_429_RETRIES {
+            if let Some(deadline) = *next_send {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining > MAX_RETRY_AFTER {
+                    return Err(NotifyError::Channel(format!(
+                        "telegram rate limit active for another {}s (exceeds {}s retry budget)",
+                        remaining.as_secs(),
+                        MAX_RETRY_AFTER.as_secs()
+                    )));
+                }
+                tokio::time::sleep_until(deadline).await;
+            }
+            let (status, raw) = self.call("sendMessage", Some(&body)).await?;
+            let reply: TelegramReply = parse_reply(status, &raw)?;
+            if status.is_success() && reply.ok {
+                *next_send = Some(tokio::time::Instant::now() + self.min_interval);
+                return Ok(());
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = reply
+                    .parameters
+                    .and_then(|params| params.retry_after)
+                    .map_or(self.min_interval, Duration::from_secs);
+                let wait = retry_after.max(self.min_interval);
+                *next_send = Some(tokio::time::Instant::now() + wait);
+                if attempt < MAX_429_RETRIES && retry_after <= MAX_RETRY_AFTER {
+                    continue;
+                }
+                return Err(refusal(status, reply.description.as_deref()));
+            }
+            *next_send = Some(tokio::time::Instant::now() + self.min_interval);
+            return Err(refusal(status, reply.description.as_deref()));
+        }
+        unreachable!("loop returns on the final attempt")
     }
 
     /// `getMe`: proves the token authenticates, and answers the bot's own
@@ -182,6 +254,10 @@ impl TelegramChannel {
 impl NotificationChannel for TelegramChannel {
     fn name(&self) -> &'static str {
         "telegram"
+    }
+
+    fn destination(&self) -> String {
+        format!("telegram:{}", self.chat_id)
     }
 
     fn send<'a>(
@@ -363,5 +439,84 @@ mod tests {
             ..sample(Severity::Low)
         };
         assert!(format_text(&long).chars().count() <= MAX_TEXT);
+    }
+
+    #[tokio::test]
+    async fn paced_channel_serializes_sends_and_honors_429_retry_after() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/bot123:abc/sendMessage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                    "ok": false,
+                    "description": "Too Many Requests: retry after 0",
+                    "parameters": { "retry_after": 0 }
+                })),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/bot123:abc/sendMessage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let channel = std::sync::Arc::new(
+            TelegramChannel::new(Secret::new("123:abc"), "42".into())
+                .expect("client")
+                .with_base_url(server.uri())
+                .with_pacing(Duration::from_millis(40)),
+        );
+        let first_note = sample(Severity::High);
+        let second_note = sample(Severity::Medium);
+        let started = tokio::time::Instant::now();
+        let (first, second) = tokio::join!(channel.send(&first_note), channel.send(&second_note));
+        first.expect("retried 429 succeeds");
+        second.expect("second paced send succeeds");
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "paced sends and 429 retry must wait at least two intervals"
+        );
+
+        // A retry_after beyond MAX_RETRY_AFTER fails immediately instead of
+        // stalling past the one-shot drain budget.
+        let throttled = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                    "ok": false,
+                    "description": "Too Many Requests: retry after 120",
+                    "parameters": { "retry_after": 120 }
+                })),
+            )
+            .expect(1)
+            .mount(&throttled)
+            .await;
+        let capped = TelegramChannel::new(Secret::new("123:abc"), "42".into())
+            .expect("client")
+            .with_base_url(throttled.uri())
+            .with_pacing(Duration::from_millis(10));
+        let err = capped
+            .send(&sample(Severity::High))
+            .await
+            .expect_err("oversized retry_after must fail");
+        assert!(err.to_string().contains("429"), "{err}");
+
+        // A queued second message sees the preserved 120s deadline and fails
+        // promptly without sending another HTTP request (`.expect(1)` above).
+        let second_err = capped
+            .send(&sample(Severity::Medium))
+            .await
+            .expect_err("queued send under active oversized backoff must fail promptly");
+        assert!(
+            second_err.to_string().contains("rate limit"),
+            "{second_err}"
+        );
     }
 }

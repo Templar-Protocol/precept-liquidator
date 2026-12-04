@@ -49,8 +49,8 @@ use crate::math::{
     div_floor, mul_ceil, mul_floor, MathError, OraclePrices, PositionData, Reserve, SCALAR_7,
 };
 use crate::notifier::{
-    position_eligible_message, Delivery, EligiblePosition, Holding, Notification, NotificationKind,
-    Notifier, Severity,
+    position_approaching_message, position_eligible_message, Delivery, EligiblePosition, Holding,
+    Notification, NotificationKind, Notifier, Severity,
 };
 use crate::queue::{QueueError, Submission, SubmissionQueue, CREATION_RETRIES};
 use crate::store::{
@@ -110,6 +110,12 @@ pub struct AuctioneerConfig {
     /// The health factor at or below which a borrower is liquidatable, 7
     /// decimals (`LIQ_HF_THRESHOLD`).
     pub liquidation_health_factor: i128,
+    /// The health factor at or below which a borrower above
+    /// [`Self::liquidation_health_factor`] is approaching liquidation, 7
+    /// decimals (`LIQ_WARN_HF_THRESHOLD`). A position at or below the
+    /// liquidation threshold is eligible, and this band is not also
+    /// raised for it.
+    pub warn_health_factor: i128,
     /// The health factor a liquidation aims to leave the borrower at, 7
     /// decimals (`TARGET_HF`).
     pub target_health_factor: i128,
@@ -487,7 +493,9 @@ const MAX_PENDING_ALERTS: usize = 64;
 /// other's bad-debt or health-factor logic.
 enum PositionAssessment {
     NoLiabilities,
-    Healthy,
+    Healthy {
+        health_factor: i128,
+    },
     BadDebt,
     Underwater {
         health_factor: i128,
@@ -661,6 +669,16 @@ impl<'a> Auctioneer<'a> {
         std::mem::take(&mut *overflowed)
     }
 
+    /// Whether any dropped eligibility alert is waiting for
+    /// [`Self::retry_dropped_alerts`].
+    pub(crate) fn has_pending_alerts(&self) -> bool {
+        !self
+            .pending_alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// Sends eligibility alerts a previous tick could not hand to the
     /// channel because every in-flight permit was taken. [`Delivery::Dropped`]
     /// rolls the dedup entry back, so this is a new attempt, not a second
@@ -802,13 +820,17 @@ impl<'a> Auctioneer<'a> {
     }
 
     /// Notifies when `account` is at or below
-    /// [`AuctioneerConfig::liquidation_health_factor`] or in bad debt, using
-    /// the [`PositionAssessment`] already computed for `decide_one`.
+    /// [`AuctioneerConfig::liquidation_health_factor`] or in bad debt
+    /// ([`NotificationKind::PositionEligible`]), or above that threshold
+    /// and at or below [`AuctioneerConfig::warn_health_factor`]
+    /// ([`NotificationKind::PositionApproaching`]). The two kinds do not
+    /// share a cooldown. A position that is already liquidatable raises
+    /// only the eligible alert.
     ///
     /// Does nothing when [`Auctioneer::with_alerts`] was not called. A
-    /// healthy borrower clears any stale entry waiting in `pending_alerts`.
-    /// An assessment failure is left to `decide`'s own warning so the same
-    /// borrower is not logged twice.
+    /// borrower above the warn threshold clears any stale entry waiting in
+    /// `pending_alerts`. An assessment failure is left to `decide`'s own
+    /// warning so the same borrower is not logged twice.
     fn observe_eligibility(
         &self,
         pool: &str,
@@ -820,10 +842,25 @@ impl<'a> Auctioneer<'a> {
         let Some(notifier) = &self.notifier else {
             return;
         };
-        let health_factor = match assessment {
-            Ok(PositionAssessment::BadDebt) => 0,
-            Ok(PositionAssessment::Underwater { health_factor, .. }) => *health_factor,
-            Ok(PositionAssessment::Healthy | PositionAssessment::NoLiabilities) => {
+        let (kind, severity, health_factor) = match assessment {
+            Ok(PositionAssessment::BadDebt) => {
+                (NotificationKind::PositionEligible, Severity::High, 0)
+            }
+            Ok(PositionAssessment::Underwater { health_factor, .. }) => (
+                NotificationKind::PositionEligible,
+                Severity::High,
+                *health_factor,
+            ),
+            Ok(PositionAssessment::Healthy { health_factor })
+                if *health_factor <= self.config.warn_health_factor =>
+            {
+                (
+                    NotificationKind::PositionApproaching,
+                    Severity::Medium,
+                    *health_factor,
+                )
+            }
+            Ok(PositionAssessment::Healthy { .. } | PositionAssessment::NoLiabilities) => {
                 self.pending_alerts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -833,31 +870,47 @@ impl<'a> Auctioneer<'a> {
             Err(_) => return,
         };
         let position = eligible_position(health_factor, snapshot, reserves, account);
-        tracing::info!(
-            pool,
-            account,
-            health_factor = position.health_factor,
-            "position eligible for liquidation"
-        );
-        let notification = Notification {
-            kind: NotificationKind::PositionEligible,
-            severity: Severity::High,
-            pool: pool.to_string(),
-            account: Some(account.to_string()),
-            message: position_eligible_message(
-                self.pool_names.get(pool).map(String::as_str),
+        let market = self.pool_names.get(pool).map(String::as_str);
+        let message = if kind == NotificationKind::PositionApproaching {
+            tracing::info!(
+                pool,
+                account,
+                health_factor = position.health_factor,
+                threshold = self.config.warn_health_factor,
+                "position approaching liquidation"
+            );
+            position_approaching_message(
+                market,
                 account,
                 &position,
                 &self.network_passphrase,
-            ),
+                self.config.warn_health_factor,
+            )
+        } else {
+            tracing::info!(
+                pool,
+                account,
+                health_factor = position.health_factor,
+                "position eligible for liquidation"
+            );
+            position_eligible_message(market, account, &position, &self.network_passphrase)
+        };
+        let notification = Notification {
+            kind,
+            severity,
+            pool: pool.to_string(),
+            account: Some(account.to_string()),
+            message,
         };
         // A drop is not a delivery. The notifier logs it and rolls the
         // dedup entry back; this keeps the latest notification per
         // `(pool, account)` up to `MAX_PENDING_ALERTS` for a later tick
         // rather than treating the recheck flag as the retry, which would
-        // run `act` a second time.
+        // run `act` a second time. A send that was accepted replaces any
+        // earlier pending text, so a dropped approaching alert is not
+        // retried after the position has crossed into liquidatable.
+        let key = (pool.to_string(), account.to_string());
         if notifier.notify(notification.clone()) == Delivery::Dropped {
-            let key = (pool.to_string(), account.to_string());
             let mut queued = self
                 .pending_alerts
                 .lock()
@@ -876,6 +929,11 @@ impl<'a> Auctioneer<'a> {
                     "dropped eligibility alert retry buffer is full; relying on log fallback"
                 );
             }
+        } else {
+            self.pending_alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
         }
     }
 
@@ -938,7 +996,9 @@ impl<'a> Auctioneer<'a> {
         // regardless of the oracle's own decimals.
         let normalized = mul_floor(health, SCALAR_7, data.scalar)?;
         if normalized > self.config.liquidation_health_factor {
-            return Ok(PositionAssessment::Healthy);
+            return Ok(PositionAssessment::Healthy {
+                health_factor: normalized,
+            });
         }
         Ok(PositionAssessment::Underwater {
             health_factor: normalized,
@@ -998,7 +1058,7 @@ impl<'a> Auctioneer<'a> {
             PositionAssessment::NoLiabilities => {
                 return Ok(Decision::Skip(SkipReason::NoLiabilities))
             }
-            PositionAssessment::Healthy => return Ok(Decision::Skip(SkipReason::Healthy)),
+            PositionAssessment::Healthy { .. } => return Ok(Decision::Skip(SkipReason::Healthy)),
             PositionAssessment::BadDebt => return Ok(Decision::BadDebt),
             PositionAssessment::Underwater { data, .. } => data,
         };
@@ -1634,6 +1694,11 @@ mod tests {
     fn config(own_addresses: BTreeSet<String>) -> AuctioneerConfig {
         AuctioneerConfig {
             liquidation_health_factor: 9_980_000,
+            // Just above the liquidation threshold and below both golden
+            // fixture health factors, so the existing "above 0.998 alerts
+            // nobody" cases stay quiet. A test of the warn band sets this
+            // itself.
+            warn_health_factor: 9_980_001,
             target_health_factor: 10_600_000,
             plan_iterations: 5,
             dry_run: true,
@@ -2101,6 +2166,94 @@ mod tests {
             accounts,
             BTreeSet::from([USER_ONE.to_string(), USER_TWO.to_string()])
         );
+        Ok(())
+    }
+
+    /// `0.998 < HF <= LIQ_WARN_HF_THRESHOLD` is `position_approaching`.
+    /// A position at or below the liquidation threshold is
+    /// `position_eligible` only, and an earlier approaching alert does not
+    /// suppress it.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_warn_band_alerts_approaching_and_does_not_suppress_eligible(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use crate::config::NetworkName;
+        use crate::harness::RecordingChannel;
+        use crate::notifier::telegram;
+        use std::time::Duration;
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let users = [tracked_user(USER_ONE), tracked_user(USER_TWO)];
+        let names = BTreeMap::from([(POOL.to_string(), "Fixture".to_string())]);
+        let user_one = GOLDEN_HEALTH
+            .iter()
+            .find(|(account, _)| *account == USER_ONE)
+            .expect("golden")
+            .1;
+        let user_two = GOLDEN_HEALTH
+            .iter()
+            .find(|(account, _)| *account == USER_TWO)
+            .expect("golden")
+            .1;
+
+        let mut warn = config(BTreeSet::new());
+        warn.liquidation_health_factor = 9_980_000;
+        warn.warn_health_factor = 10_100_000;
+        assert!(user_one > warn.liquidation_health_factor && user_one <= warn.warn_health_factor);
+        assert!(user_two > warn.warn_health_factor);
+
+        let log = Arc::new(RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&log)),
+            Duration::from_hours(24),
+        ));
+        harness::script_snapshot(&rpc, &[USER_ONE, USER_TWO]);
+        let auctioneer = Auctioneer::new(&client, &store, warn.clone(), None).with_alerts(
+            Arc::clone(&notifier),
+            NetworkName::Mainnet.passphrase(),
+            names.clone(),
+        );
+        auctioneer.decide(POOL, &users, tick).await.expect("decide");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = log.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].kind, NotificationKind::PositionApproaching);
+        assert_eq!(sent[0].severity, Severity::Medium);
+        assert_eq!(sent[0].account.as_deref(), Some(USER_ONE));
+        let text = telegram::format_text(&sent[0]);
+        assert!(text.contains("approaching liquidation"), "{text}");
+        assert!(text.contains("1.01"), "{text}");
+        assert!(text.contains("health factor: 1.0070767"), "{text}");
+        assert!(text.contains("market: Fixture"), "{text}");
+        assert!(text.contains(&format!("account: {USER_ONE}")), "{text}");
+        assert!(text.contains("pool:"), "{text}");
+
+        harness::script_snapshot(&rpc, &[USER_ONE, USER_TWO]);
+        auctioneer.decide(POOL, &users, tick).await.expect("again");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(log.sent().len(), 1, "the approaching cooldown holds");
+
+        let mut crossed = warn;
+        crossed.liquidation_health_factor = user_one;
+        harness::script_snapshot(&rpc, &[USER_ONE, USER_TWO]);
+        let auctioneer = Auctioneer::new(&client, &store, crossed, None).with_alerts(
+            Arc::clone(&notifier),
+            NetworkName::Mainnet.passphrase(),
+            names,
+        );
+        auctioneer
+            .decide(POOL, &users, tick)
+            .await
+            .expect("crossed");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = log.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1].kind, NotificationKind::PositionEligible);
+        assert_eq!(sent[1].account.as_deref(), Some(USER_ONE));
+        assert_eq!(sent[1].severity, Severity::High);
         Ok(())
     }
 
