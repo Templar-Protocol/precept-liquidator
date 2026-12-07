@@ -186,7 +186,11 @@ Telegram notifier a normal run uses — one message per pool, account and
 kind, on `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (24 by default). A
 borrower above that and at or below `LIQ_WARN_HF_THRESHOLD` (default
 `1.01`) raises `position_approaching` instead, on its own cooldown, so
-the liquidatable alert still fires when the position crosses. That
+the liquidatable alert still fires when the position crosses. Setting
+`ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
+additionally suppresses both alerts when every liability is priced and
+total priced borrow is at or under that floor; unpriced liabilities and
+overflows still alert, and liquidation decisions are unchanged. That
 pair also fires from a normal run. The README's alert-only section is
 the runbook: token and chat id, RPC key, `ALERT_ONLY`, `DRY_RUN`, and
 the pools file.

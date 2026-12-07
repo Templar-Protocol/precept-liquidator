@@ -1421,6 +1421,7 @@ fn auctioneer_config_from(config: &ServiceConfig, signing: &SigningContext) -> A
     AuctioneerConfig {
         liquidation_health_factor: config.liquidation_health_factor,
         warn_health_factor: config.warn_health_factor,
+        alert_min_borrow_usd: config.alert_min_borrow_usd,
         target_health_factor: config.target_health_factor,
         plan_iterations: config.plan_iterations,
         dry_run: config.dry_run,
@@ -5979,6 +5980,7 @@ mod tests {
             // Below both golden fixture health factors; see the same field
             // on `auctioneer::config`.
             warn_health_factor: 9_980_001,
+            alert_min_borrow_usd: 0,
             target_health_factor: 10_600_000,
             plan_iterations: 5,
             dry_run: true,
@@ -8494,6 +8496,7 @@ mod tests {
             scan_health_factor: 11_000_000,
             liquidation_health_factor: 9_980_000,
             warn_health_factor: 9_980_001,
+            alert_min_borrow_usd: 0,
             target_health_factor: 10_600_000,
             oracle_scan_ledgers: 10,
             price_delta_bps: 100,
