@@ -116,6 +116,14 @@ pub struct AuctioneerConfig {
     /// liquidation threshold is eligible, and this band is not also
     /// raised for it.
     pub warn_health_factor: i128,
+    /// Priced borrow, in USD at 7 decimals (`ALERT_MIN_BORROW_USD`), that
+    /// an eligibility alert requires. Zero sends the alert for every
+    /// position in the band. A positive value suppresses
+    /// `position_eligible` and `position_approaching` when every liability
+    /// is priced and the sum is at or under this amount scaled into the
+    /// pool oracle's units. The oracle's unit is treated as USD.
+    /// [`Auctioneer::decide_one`] does not read it.
+    pub alert_min_borrow_usd: i128,
     /// The health factor a liquidation aims to leave the borrower at, 7
     /// decimals (`TARGET_HF`).
     pub target_health_factor: i128,
@@ -617,6 +625,121 @@ fn holdings_of(
     holdings
 }
 
+/// What [`alert_borrow_floor`] decided for one eligibility alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertBorrowFloor {
+    /// Send it. The floor is zero, or priced debt is strictly above it.
+    Above,
+    /// Every liability is priced and the sum is at or under the floor.
+    AtOrUnder { debt: i128, threshold: i128 },
+    /// A liability has no oracle price. The alert is not suppressed.
+    Unpriced,
+    /// Scaling the floor or summing the debt did not fit in `i128`.
+    /// The alert is not suppressed.
+    Overflow,
+}
+
+/// Whether an eligibility alert clears `ALERT_MIN_BORROW_USD`.
+///
+/// `min_borrow_usd` is that knob in 7-decimal fixed point. Zero answers
+/// [`AlertBorrowFloor::Above`] without reading the position, which is
+/// today's behavior: every position in the health-factor band alerts.
+/// A positive floor is scaled by `10^oracle_decimals` and compared with
+/// the sum of the debt holdings' `oracle_value`s. The pool oracle's unit
+/// is treated as USD. The comparison is strict (`debt > threshold`).
+///
+/// An unpriced liability, or a scale or sum that overflows, fails open.
+/// A missing price must not hide a position that may be large, and the
+/// same is true of a sum this crate cannot name.
+fn alert_borrow_floor(position: &EligiblePosition, min_borrow_usd: i128) -> AlertBorrowFloor {
+    if min_borrow_usd <= 0 {
+        return AlertBorrowFloor::Above;
+    }
+    if position
+        .debt
+        .iter()
+        .any(|holding| holding.oracle_value.is_none())
+    {
+        return AlertBorrowFloor::Unpriced;
+    }
+    let mut debt = 0_i128;
+    for holding in &position.debt {
+        let Some(value) = holding.oracle_value else {
+            return AlertBorrowFloor::Unpriced;
+        };
+        debt = match debt.checked_add(value) {
+            Some(sum) => sum,
+            None => return AlertBorrowFloor::Overflow,
+        };
+    }
+    let Some(threshold) = scale_borrow_floor(min_borrow_usd, position.oracle_decimals) else {
+        return AlertBorrowFloor::Overflow;
+    };
+    if debt > threshold {
+        AlertBorrowFloor::Above
+    } else {
+        AlertBorrowFloor::AtOrUnder { debt, threshold }
+    }
+}
+
+/// `true` when the eligibility alert should be sent. A priced borrow at or
+/// under the floor logs and returns `false` without notifying. An unpriced
+/// liability or an overflow logs a warning and returns `true`: the floor
+/// could not be applied, so the alert is not suppressed.
+fn borrow_floor_allows_alert(
+    pool: &str,
+    account: &str,
+    position: &EligiblePosition,
+    min_borrow_usd: i128,
+) -> bool {
+    match alert_borrow_floor(position, min_borrow_usd) {
+        AlertBorrowFloor::Above => true,
+        AlertBorrowFloor::AtOrUnder { debt, threshold } => {
+            tracing::info!(
+                pool,
+                account,
+                debt,
+                threshold,
+                "priced borrow is at or under ALERT_MIN_BORROW_USD; not notifying"
+            );
+            false
+        }
+        AlertBorrowFloor::Unpriced => {
+            tracing::warn!(
+                pool,
+                account,
+                "ALERT_MIN_BORROW_USD could not be applied: a liability has no oracle price"
+            );
+            true
+        }
+        AlertBorrowFloor::Overflow => {
+            tracing::warn!(
+                pool,
+                account,
+                "ALERT_MIN_BORROW_USD could not be applied: scaling or summing the borrow overflowed"
+            );
+            true
+        }
+    }
+}
+
+/// `min_borrow_usd` (dollars × 10^7) in the oracle's integer units
+/// (dollars × 10^`oracle_decimals`).
+///
+/// When the oracle has fewer than 7 decimals the scale divides and
+/// truncates toward zero. Debt is an integer, so `debt > floor(threshold)`
+/// is the same test as `debt > threshold` for a positive threshold.
+fn scale_borrow_floor(min_borrow_usd: i128, oracle_decimals: u32) -> Option<i128> {
+    const USD_DECIMALS: u32 = 7;
+    if oracle_decimals >= USD_DECIMALS {
+        let scale = 10_i128.checked_pow(oracle_decimals - USD_DECIMALS)?;
+        min_borrow_usd.checked_mul(scale)
+    } else {
+        let scale = 10_i128.checked_pow(USD_DECIMALS - oracle_decimals)?;
+        min_borrow_usd.checked_div(scale)
+    }
+}
+
 /// Largest oracle value first. An unpriced holding sorts after every
 /// priced one, and the asset address breaks a tie.
 fn sort_holdings(holdings: &mut [Holding]) {
@@ -796,9 +919,10 @@ impl<'a> Auctioneer<'a> {
         for i in pending {
             let user = &users[i];
             let assessment = self.assess_position(&user.account, &snapshot, &reserves, valued_at);
-            // Independent of `decide_one`'s skip reasons: an open auction
-            // or a plan that does not close the excess is still a position
-            // at or below the threshold, and that is what the alert names.
+            // Independent of `decide_one`'s skip reasons, and of the borrow
+            // floor: an open auction or a plan that does not close the
+            // excess is still a position in the band, and the floor only
+            // decides whether that position is notified.
             self.observe_eligibility(pool, &user.account, &snapshot, &reserves, &assessment);
             match self
                 .decide_one(pool, &user.account, &snapshot, &reserves, assessment)
@@ -826,6 +950,16 @@ impl<'a> Auctioneer<'a> {
     /// ([`NotificationKind::PositionApproaching`]). The two kinds do not
     /// share a cooldown. A position that is already liquidatable raises
     /// only the eligible alert.
+    ///
+    /// [`AuctioneerConfig::alert_min_borrow_usd`], when positive, is
+    /// applied after the position is built and before
+    /// [`Notifier::notify`]. Priced borrow at or under the floor returns
+    /// without notifying and without writing `pending_alerts`, so the
+    /// kind's cooldown is not started and a later borrow above the floor
+    /// can still alert. An unpriced liability, or a scale or sum that
+    /// overflows, does not suppress the alert. Zero leaves both alerts
+    /// as they were. [`Auctioneer::decide_one`] is not this function's
+    /// to change.
     ///
     /// Does nothing when [`Auctioneer::with_alerts`] was not called. A
     /// borrower above the warn threshold clears any stale entry waiting in
@@ -870,6 +1004,9 @@ impl<'a> Auctioneer<'a> {
             Err(_) => return,
         };
         let position = eligible_position(health_factor, snapshot, reserves, account);
+        if !borrow_floor_allows_alert(pool, account, &position, self.config.alert_min_borrow_usd) {
+            return;
+        }
         let market = self.pool_names.get(pool).map(String::as_str);
         let message = if kind == NotificationKind::PositionApproaching {
             tracing::info!(
@@ -1699,6 +1836,7 @@ mod tests {
             // nobody" cases stay quiet. A test of the warn band sets this
             // itself.
             warn_health_factor: 9_980_001,
+            alert_min_borrow_usd: 0,
             target_health_factor: 10_600_000,
             plan_iterations: 5,
             dry_run: true,
@@ -2027,6 +2165,282 @@ mod tests {
             .expect("golden entry")
             .1;
         assert!(golden > 9_980_000);
+        Ok(())
+    }
+
+    fn debt_holding(asset: &str, oracle_value: Option<i128>) -> Holding {
+        Holding {
+            asset: asset.to_string(),
+            amount: 1,
+            decimals: 7,
+            oracle_value,
+        }
+    }
+
+    fn debt_position(oracle_decimals: u32, debt: Vec<Holding>) -> EligiblePosition {
+        EligiblePosition {
+            health_factor: 0,
+            oracle_decimals,
+            collateral: Vec::new(),
+            debt,
+        }
+    }
+
+    /// Priced debt against a scaled USD floor: under and equal suppress,
+    /// strictly over alerts, and a mix of priced and unpriced debt fails
+    /// open. The floor is dollars × 10^7, then × 10^`oracle_decimals`.
+    #[test]
+    fn the_borrow_floor_compares_priced_debt_with_a_scaled_usd_amount() {
+        let hundred = 100 * 10_000_000;
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(7, vec![debt_holding("a", Some(999_999_999))]),
+                hundred,
+            ),
+            AlertBorrowFloor::AtOrUnder {
+                debt: 999_999_999,
+                threshold: 1_000_000_000,
+            }
+        );
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(7, vec![debt_holding("a", Some(1_000_000_000))]),
+                hundred,
+            ),
+            AlertBorrowFloor::AtOrUnder {
+                debt: 1_000_000_000,
+                threshold: 1_000_000_000,
+            }
+        );
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(
+                    7,
+                    vec![
+                        debt_holding("a", Some(500_000_000)),
+                        debt_holding("b", Some(500_000_001)),
+                    ],
+                ),
+                hundred,
+            ),
+            AlertBorrowFloor::Above
+        );
+
+        // $100 at 2 oracle decimals is 10_000, not the 7-decimal encoding.
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(2, vec![debt_holding("a", Some(10_000))]),
+                hundred,
+            ),
+            AlertBorrowFloor::AtOrUnder {
+                debt: 10_000,
+                threshold: 10_000,
+            }
+        );
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(2, vec![debt_holding("a", Some(10_001))]),
+                hundred,
+            ),
+            AlertBorrowFloor::Above
+        );
+
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(
+                    7,
+                    vec![
+                        debt_holding("priced", Some(1)),
+                        debt_holding("unpriced", None),
+                    ],
+                ),
+                hundred,
+            ),
+            AlertBorrowFloor::Unpriced
+        );
+        assert_eq!(
+            alert_borrow_floor(&debt_position(7, vec![debt_holding("a", Some(0))]), 0),
+            AlertBorrowFloor::Above,
+            "a zero floor alerts every position in the band"
+        );
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(
+                    7,
+                    vec![
+                        debt_holding("a", Some(i128::MAX)),
+                        debt_holding("b", Some(1)),
+                    ],
+                ),
+                hundred,
+            ),
+            AlertBorrowFloor::Overflow
+        );
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(40, vec![debt_holding("a", Some(1))]),
+                hundred
+            ),
+            AlertBorrowFloor::Overflow
+        );
+    }
+
+    /// A positive `ALERT_MIN_BORROW_USD` suppresses both eligibility alerts
+    /// when priced borrow is at or under the floor, and leaves the
+    /// decision `decide_one` made. Borrow strictly over the floor still
+    /// notifies, and a suppressed pass does not start the cooldown.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_borrow_floor_suppresses_alerts_and_leaves_the_decision(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use crate::config::NetworkName;
+        use crate::harness::RecordingChannel;
+        use std::time::Duration;
+
+        // One unit of a 7-decimal dollar sits under the fixture's priced
+        // borrow. A trillion dollars sits over it. Both are positive, so
+        // the floor is applied rather than skipped the way zero is.
+        const FLOOR_BELOW_BORROW: i128 = 1;
+        const FLOOR_ABOVE_BORROW: i128 = 1_000_000_000_000 * 10_000_000;
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let user = [tracked_user(USER_ONE)];
+        let user_one = GOLDEN_HEALTH
+            .iter()
+            .find(|(account, _)| *account == USER_ONE)
+            .expect("golden")
+            .1;
+
+        let notifier_for = |log: &Arc<RecordingChannel>| {
+            Arc::new(Notifier::new(
+                Box::new(Arc::clone(log)),
+                Duration::from_hours(24),
+            ))
+        };
+
+        let mut eligible = config(BTreeSet::new());
+        eligible.liquidation_health_factor = user_one;
+        let open_log = Arc::new(RecordingChannel::new(false));
+        let open_notifier = notifier_for(&open_log);
+        let mut open_config = eligible.clone();
+        open_config.alert_min_borrow_usd = FLOOR_BELOW_BORROW;
+        harness::script_snapshot(&rpc, &[USER_ONE]);
+        let open = Auctioneer::new(&client, &store, open_config, None).with_alerts(
+            Arc::clone(&open_notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        let open_decisions = open
+            .decide(POOL, &user, tick)
+            .await
+            .expect("over the floor");
+        assert!(open_notifier.drain(Duration::from_secs(2)).await);
+        let sent = open_log.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].kind, NotificationKind::PositionEligible);
+        assert_eq!(sent[0].account.as_deref(), Some(USER_ONE));
+        assert!(!open.has_pending_alerts());
+
+        let held_log = Arc::new(RecordingChannel::new(false));
+        let held_notifier = notifier_for(&held_log);
+        let mut held_config = eligible.clone();
+        held_config.alert_min_borrow_usd = FLOOR_ABOVE_BORROW;
+        harness::script_snapshot(&rpc, &[USER_ONE]);
+        let held = Auctioneer::new(&client, &store, held_config, None).with_alerts(
+            Arc::clone(&held_notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        let held_decisions = held
+            .decide(POOL, &user, tick)
+            .await
+            .expect("at or under the floor");
+        assert!(held_notifier.drain(Duration::from_secs(2)).await);
+        assert!(
+            held_log.sent().is_empty(),
+            "priced borrow at or under the floor is not notified: {:?}",
+            held_log.sent()
+        );
+        assert!(!held.has_pending_alerts());
+        assert_eq!(
+            held_decisions, open_decisions,
+            "the floor does not change the liquidation decision"
+        );
+
+        let mut cleared_config = eligible;
+        cleared_config.alert_min_borrow_usd = FLOOR_BELOW_BORROW;
+        harness::script_snapshot(&rpc, &[USER_ONE]);
+        let cleared = Auctioneer::new(&client, &store, cleared_config, None).with_alerts(
+            Arc::clone(&held_notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        cleared
+            .decide(POOL, &user, tick)
+            .await
+            .expect("floor cleared");
+        assert!(held_notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(
+            held_log.sent().len(),
+            1,
+            "a suppressed alert does not start the cooldown"
+        );
+
+        let mut approaching = config(BTreeSet::new());
+        approaching.liquidation_health_factor = 9_980_000;
+        approaching.warn_health_factor = user_one;
+        assert!(user_one > approaching.liquidation_health_factor);
+        assert!(user_one <= approaching.warn_health_factor);
+
+        let warn_log = Arc::new(RecordingChannel::new(false));
+        let warn_notifier = notifier_for(&warn_log);
+        let mut warn_open_config = approaching.clone();
+        warn_open_config.alert_min_borrow_usd = FLOOR_BELOW_BORROW;
+        harness::script_snapshot(&rpc, &[USER_ONE]);
+        let warn_open = Auctioneer::new(&client, &store, warn_open_config, None).with_alerts(
+            Arc::clone(&warn_notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        let warn_open_decisions = warn_open
+            .decide(POOL, &user, tick)
+            .await
+            .expect("approaching over the floor");
+        assert!(warn_notifier.drain(Duration::from_secs(2)).await);
+        let sent = warn_log.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].kind, NotificationKind::PositionApproaching);
+        assert_eq!(sent[0].account.as_deref(), Some(USER_ONE));
+        assert_eq!(
+            warn_open_decisions,
+            vec![(USER_ONE.to_string(), Decision::Skip(SkipReason::Healthy))]
+        );
+
+        let warn_held_log = Arc::new(RecordingChannel::new(false));
+        let warn_held_notifier = notifier_for(&warn_held_log);
+        let mut warn_held_config = approaching;
+        warn_held_config.alert_min_borrow_usd = FLOOR_ABOVE_BORROW;
+        harness::script_snapshot(&rpc, &[USER_ONE]);
+        let warn_held = Auctioneer::new(&client, &store, warn_held_config, None).with_alerts(
+            Arc::clone(&warn_held_notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+        let warn_held_decisions = warn_held
+            .decide(POOL, &user, tick)
+            .await
+            .expect("approaching under the floor");
+        assert!(warn_held_notifier.drain(Duration::from_secs(2)).await);
+        assert!(
+            warn_held_log.sent().is_empty(),
+            "an approaching position under the floor is not notified: {:?}",
+            warn_held_log.sent()
+        );
+        assert!(!warn_held.has_pending_alerts());
+        assert_eq!(warn_held_decisions, warn_open_decisions);
         Ok(())
     }
 

@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ALERT_MIN_BORROW_USD` (default `0`) suppresses `position_eligible` and
+  `position_approaching` when every liability is priced and the sum of
+  oracle debt is at or under that many USD. The pool oracle's unit is
+  treated as USD. The comparison is strict and in integer oracle units.
+  A missing price or an overflow still alerts, and the liquidation
+  decision is unchanged. `0` alerts every position in the health-factor
+  band.
 - `position_approaching` when a borrower's health factor is above
   `LIQ_HF_THRESHOLD` and at or below `LIQ_WARN_HF_THRESHOLD` (default
   `1.01`). Its cooldown is separate from `position_eligible`.

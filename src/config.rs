@@ -197,6 +197,32 @@ fn target_health_factor(text: &str) -> Result<Decimal7, String> {
     Ok(value)
 }
 
+/// `ALERT_MIN_BORROW_USD`: a non-negative finite USD amount, at most 7
+/// decimal places.
+///
+/// The `f64` parse is a gate, not the value. It exists to refuse `inf`
+/// and `nan` — and a negative, `-0` included — before [`Decimal7`]
+/// stores the exact decimal text. A non-finite or negative floor is a
+/// startup error rather than a clamp: clamping would alert positions an
+/// operator named a floor to hold back, or treat a non-number as zero.
+fn alert_min_borrow_usd(text: &str) -> Result<Decimal7, String> {
+    if let Ok(value) = text.parse::<f64>() {
+        if !value.is_finite() {
+            return Err(format!(
+                "`{text}` is not finite: ALERT_MIN_BORROW_USD is a USD amount and is refused \
+                 rather than clamped"
+            ));
+        }
+        if value.is_sign_negative() {
+            return Err(format!(
+                "`{text}` is negative: ALERT_MIN_BORROW_USD must be at least 0 and is refused \
+                 rather than clamped"
+            ));
+        }
+    }
+    text.parse()
+}
+
 /// `HF_SAFETY_MULTIPLIER`'s parser: a `Decimal7` of at least one.
 fn health_multiplier(text: &str) -> Result<Decimal7, String> {
     let value: Decimal7 = text.parse()?;
@@ -600,6 +626,13 @@ pub struct ServiceConfig {
     /// decimals. Strictly above the liquidation threshold and strictly
     /// below [`Self::scan_health_factor`].
     pub warn_health_factor: i128,
+    /// Priced borrow, in USD at 7 decimals (`ALERT_MIN_BORROW_USD`), that
+    /// `position_eligible` and `position_approaching` require. Zero sends
+    /// both for every position in the health-factor band. A positive value
+    /// is scaled by `10^oracle_decimals` and compared, strictly greater
+    /// than, with the integer sum of priced debt. The pool oracle's unit
+    /// is treated as USD. It never changes a liquidation decision.
+    pub alert_min_borrow_usd: i128,
     /// The health factor a liquidation aims to leave the borrower at, 7
     /// decimals.
     pub target_health_factor: i128,
@@ -834,6 +867,25 @@ pub struct Args {
     /// above it would name a band the scan never flags.
     #[arg(long, env = "LIQ_WARN_HF_THRESHOLD", default_value = "1.01")]
     pub liq_warn_hf_threshold: Decimal7,
+
+    /// Priced borrow, in USD, that a position must exceed before
+    /// `position_eligible` or `position_approaching` is sent.
+    ///
+    /// Zero, the default, alerts every position in the health-factor band.
+    /// A positive amount is scaled by `10^oracle_decimals` and compared
+    /// with the integer sum of priced debt; the alert is sent only when
+    /// that sum is strictly greater. The pool oracle's unit is treated as
+    /// USD. A liability with no price, or a sum or scale that overflows,
+    /// does not suppress the alert. Negative and non-finite values are
+    /// refused at parse rather than clamped. This floor does not change
+    /// who is liquidated, which auction is created, or what is filled.
+    #[arg(
+        long,
+        env = "ALERT_MIN_BORROW_USD",
+        default_value = "0",
+        value_parser = alert_min_borrow_usd,
+    )]
+    pub alert_min_borrow_usd: Decimal7,
 
     /// The health factor a liquidation aims to leave the borrower at.
     ///
@@ -1221,6 +1273,7 @@ impl Args {
             scan_health_factor: self.scan_hf_threshold.get(),
             liquidation_health_factor: self.liq_hf_threshold.get(),
             warn_health_factor: self.liq_warn_hf_threshold.get(),
+            alert_min_borrow_usd: self.alert_min_borrow_usd.get(),
             target_health_factor: self.target_hf.get(),
             oracle_scan_ledgers: self.oracle_scan_ledgers,
             price_delta_bps: self.price_delta_bps,
@@ -1555,6 +1608,7 @@ mod tests {
             "TX_POLL_LEDGERS",
             "DRY_RUN",
             "ALERT_ONLY",
+            "ALERT_MIN_BORROW_USD",
             "LOG_FORMAT",
             "DATABASE_MAX_CONNECTIONS",
             "POOLS_FILE",
@@ -2157,6 +2211,59 @@ supported_lot = ["*"]
             refused.is_err(),
             "a value the 7-decimal scale cannot hold is a startup error"
         );
+    }
+
+    /// `ALERT_MIN_BORROW_USD` defaults to zero, which alerts every position
+    /// in the health-factor band. `100` is the production floor and parses
+    /// as USD in 7-decimal fixed point. A negative or non-finite value is
+    /// a startup error rather than a clamp, and the resolved configuration
+    /// prints the amount: it is not a secret.
+    #[test]
+    fn alert_min_borrow_usd_defaults_to_zero_and_refuses_a_bad_amount() {
+        assert_clean_environment();
+        let args = parse(&["liquidator"]);
+        assert_eq!(args.alert_min_borrow_usd.get(), 0);
+
+        let accepted = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--alert-min-borrow-usd",
+            "100",
+        ]);
+        assert_eq!(accepted.alert_min_borrow_usd.get(), 1_000_000_000);
+        let config = accepted
+            .service_with_secrets(Some(DB.into()), None, None)
+            .expect("configuration");
+        assert_eq!(config.alert_min_borrow_usd, 1_000_000_000);
+        let rendered = format!("{config:?}");
+        assert!(
+            rendered.contains("alert_min_borrow_usd: 1000000000"),
+            "check-config logs the floor: {rendered}"
+        );
+
+        for refused in ["-1", "-0.01", "-0", "inf", "-inf", "nan", "NaN", "infinity"] {
+            let parsed = alert_min_borrow_usd(refused).expect_err(refused);
+            assert!(
+                parsed.contains("not finite") || parsed.contains("negative"),
+                "`{refused}` must be refused as negative or non-finite, got {parsed}"
+            );
+            // The `=` form is what an environment value reaches the parser as.
+            // A bare `-1` argv token is a flag, which clap refuses before the
+            // parser, and that is still a startup error — see the fee-reserve
+            // test — but it does not exercise this parser.
+            let error = try_parse(&["liquidator", &format!("--alert-min-borrow-usd={refused}")])
+                .expect_err(refused);
+            let text = error.to_string();
+            assert!(
+                text.contains("not finite") || text.contains("negative"),
+                "startup must refuse `{refused}`, got {text}"
+            );
+        }
     }
 
     /// `TARGET_HF` outside the contract's post-liquidation band is refused
