@@ -2592,6 +2592,89 @@ mod tests {
         Ok(())
     }
 
+    /// A channel that holds every send until [`Hold::release`], so a test
+    /// can take every `NOTIFY_IN_FLIGHT` permit and make the next `notify`
+    /// answer [`Delivery::Dropped`].
+    struct Hold {
+        delivered: Mutex<Vec<Notification>>,
+        gate: Arc<tokio::sync::Notify>,
+        open: std::sync::atomic::AtomicBool,
+    }
+
+    impl Hold {
+        /// A held channel, and a notifier on it with every permit taken.
+        fn saturated() -> (Arc<Self>, Arc<Notifier>) {
+            let hold = Arc::new(Self {
+                delivered: Mutex::new(Vec::new()),
+                gate: Arc::new(tokio::sync::Notify::new()),
+                open: std::sync::atomic::AtomicBool::new(false),
+            });
+            let notifier = Arc::new(Notifier::new(
+                Box::new(Arc::clone(&hold)),
+                std::time::Duration::from_hours(24),
+            ));
+            for index in 0..crate::notifier::NOTIFY_IN_FLIGHT {
+                assert_eq!(
+                    notifier.notify(Notification {
+                        kind: NotificationKind::RpcFailing,
+                        severity: Severity::High,
+                        pool: format!("hold-{index}"),
+                        account: None,
+                        message: "hold".to_string(),
+                    }),
+                    Delivery::Queued
+                );
+            }
+            (hold, notifier)
+        }
+
+        fn release(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.gate.notify_waiters();
+        }
+
+        fn sent(&self) -> Vec<Notification> {
+            self.delivered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl crate::notifier::NotificationChannel for Arc<Hold> {
+        fn name(&self) -> &'static str {
+            "hold"
+        }
+
+        fn send<'a>(
+            &'a self,
+            notification: &'a Notification,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), crate::notifier::NotifyError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                loop {
+                    let notified = self.gate.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+                self.delivered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notification.clone());
+                Ok(())
+            })
+        }
+    }
+
     /// A dropped alert stays queued in `pending_alerts` only while the
     /// latest observation still warrants notifying. If the borrower's
     /// priced borrow later falls at or under `ALERT_MIN_BORROW_USD`,
@@ -2602,73 +2685,14 @@ mod tests {
     async fn a_suppressed_observation_clears_a_queued_dropped_alert(
         db: sqlx::PgPool,
     ) -> sqlx::Result<()> {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
-
-        use crate::notifier::{NotificationChannel, NotifyError, NOTIFY_IN_FLIGHT};
-
-        struct Hold {
-            sent: Mutex<Vec<Notification>>,
-            release: Arc<tokio::sync::Notify>,
-            released: AtomicBool,
-        }
-
-        impl NotificationChannel for Arc<Hold> {
-            fn name(&self) -> &'static str {
-                "hold"
-            }
-
-            fn send<'a>(
-                &'a self,
-                notification: &'a Notification,
-            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
-                Box::pin(async move {
-                    loop {
-                        let notified = self.release.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if self.released.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        notified.await;
-                    }
-                    self.sent
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(notification.clone());
-                    Ok(())
-                })
-            }
-        }
 
         let store = Store::from_pool(db);
         let rpc = ScriptedRpc::start().await;
         let client = RpcClient::new(&rpc.url(), None).expect("client");
         let tick = harness::fixture_tick();
         let account = synthetic_account(9);
-        let hold = Arc::new(Hold {
-            sent: Mutex::new(Vec::new()),
-            release: Arc::new(tokio::sync::Notify::new()),
-            released: AtomicBool::new(false),
-        });
-        let notifier = Arc::new(Notifier::new(
-            Box::new(Arc::clone(&hold)),
-            Duration::from_hours(24),
-        ));
-        for index in 0..NOTIFY_IN_FLIGHT {
-            assert_eq!(
-                notifier.notify(Notification {
-                    kind: NotificationKind::RpcFailing,
-                    severity: Severity::High,
-                    pool: format!("hold-{index}"),
-                    account: None,
-                    message: "hold".to_string(),
-                }),
-                Delivery::Queued
-            );
-        }
+        let (hold, notifier) = Hold::saturated();
 
         let mut floor_config = config(BTreeSet::new());
         floor_config.alert_min_borrow_usd = 100 * 10_000_000; // $100
@@ -2709,17 +2733,12 @@ mod tests {
             "suppressed observation must clear an earlier queued alert"
         );
 
-        hold.released.store(true, Ordering::SeqCst);
-        hold.release.notify_waiters();
+        hold.release();
         assert!(notifier.drain(Duration::from_secs(2)).await);
         auctioneer.retry_dropped_alerts();
         assert!(notifier.drain(Duration::from_secs(2)).await);
 
-        let sent = hold
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let sent = hold.sent();
         assert!(
             sent.iter()
                 .all(|note| note.kind != NotificationKind::PositionEligible),
@@ -2962,71 +2981,11 @@ mod tests {
     async fn a_dropped_eligibility_alert_is_retried_on_the_next_tick(
         db: sqlx::PgPool,
     ) -> sqlx::Result<()> {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use crate::notifier::{NotificationChannel, NotifyError, NOTIFY_IN_FLIGHT};
-
-        struct Hold {
-            sent: Mutex<Vec<Notification>>,
-            release: Arc<tokio::sync::Notify>,
-            released: AtomicBool,
-        }
-
-        impl NotificationChannel for Arc<Hold> {
-            fn name(&self) -> &'static str {
-                "hold"
-            }
-
-            fn send<'a>(
-                &'a self,
-                notification: &'a Notification,
-            ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
-                Box::pin(async move {
-                    loop {
-                        let notified = self.release.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if self.released.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        notified.await;
-                    }
-                    self.sent
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(notification.clone());
-                    Ok(())
-                })
-            }
-        }
-
         let store = Store::from_pool(db);
         let rpc = ScriptedRpc::start().await;
         let client = RpcClient::new(&rpc.url(), None).expect("client");
         let tick = harness::fixture_tick();
-        let hold = Arc::new(Hold {
-            sent: Mutex::new(Vec::new()),
-            release: Arc::new(tokio::sync::Notify::new()),
-            released: AtomicBool::new(false),
-        });
-        let notifier = Arc::new(Notifier::new(
-            Box::new(Arc::clone(&hold)),
-            std::time::Duration::from_hours(24),
-        ));
-        for index in 0..NOTIFY_IN_FLIGHT {
-            assert_eq!(
-                notifier.notify(Notification {
-                    kind: NotificationKind::RpcFailing,
-                    severity: Severity::High,
-                    pool: format!("hold-{index}"),
-                    account: None,
-                    message: "hold".to_string(),
-                }),
-                Delivery::Queued
-            );
-        }
+        let (hold, notifier) = Hold::saturated();
         let mut threshold = config(BTreeSet::new());
         threshold.liquidation_health_factor = 11_000_000;
         harness::script_snapshot(&rpc, &[USER_ONE]);
@@ -3057,16 +3016,13 @@ mod tests {
             "repeated drops for one borrower keep one pending entry"
         );
         assert!(
-            hold.sent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            hold.sent()
                 .iter()
                 .all(|note| note.kind != NotificationKind::PositionEligible),
             "the eligible alert found no free permit, so it was not sent"
         );
 
-        hold.released.store(true, Ordering::SeqCst);
-        hold.release.notify_waiters();
+        hold.release();
         assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
         auctioneer.retry_dropped_alerts();
         assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
@@ -3078,11 +3034,7 @@ mod tests {
                 .is_empty(),
             "retried alert is cleared once queued"
         );
-        let sent = hold
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let sent = hold.sent();
         let alerts: Vec<_> = sent
             .iter()
             .filter(|note| note.kind == NotificationKind::PositionEligible)
