@@ -1209,6 +1209,332 @@ impl Store {
     }
 }
 
+/// A seized-collateral swap the filler has recorded against one fill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapRow {
+    /// The fill this swap belongs to: the fill transaction hash, or
+    /// `dry-run:<id>` when the fill was only recorded.
+    pub fill_key: String,
+    /// The pool the fill was in.
+    pub pool: String,
+    /// The collateral contract sold. `-` is the sentinel for a fill that
+    /// had nothing to sell.
+    pub asset_in: String,
+    /// The bid asset bought.
+    pub asset_out: String,
+    /// The auction lot, in b-tokens. The underlying is computed when the
+    /// swap runs, at the reserve's `b_rate` then.
+    pub b_tokens: i128,
+    /// `pending`, `submitted`, `completed`, `skipped`, `logged` or `failed`.
+    pub status: String,
+    /// Quote or submit attempts. A row at the cap is not tried again.
+    pub attempts: i32,
+    /// Ticks the collateral was not yet in the wallet, or had no price.
+    pub waits: i32,
+    /// The swap transaction, once one was named.
+    pub swap_tx_hash: Option<String>,
+    /// Why the row is in this status. Never a secret.
+    pub detail: Option<String>,
+}
+
+/// A fill whose collateral has no `swaps` row yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnswappedFill {
+    /// `fills.id`.
+    pub id: i64,
+    /// Set once an armed fill's transaction was named.
+    pub tx_hash: Option<String>,
+    /// The pool.
+    pub pool: String,
+    /// The mode the fill was recorded in.
+    pub dry_run: bool,
+    /// d-tokens taken on, per asset.
+    pub bid: BTreeMap<String, i128>,
+    /// b-tokens received, per asset.
+    pub lot: BTreeMap<String, i128>,
+}
+
+/// One row [`Store::insert_swaps`] writes. A conflict on
+/// `(fill_key, asset_in)` inserts nothing, so a retried discovery cannot
+/// open a second swap for the same fill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSwap {
+    /// See [`SwapRow::fill_key`].
+    pub fill_key: String,
+    /// The pool.
+    pub pool: String,
+    /// The collateral contract, or the `-` sentinel.
+    pub asset_in: String,
+    /// The bid asset.
+    pub asset_out: String,
+    /// Lot b-tokens.
+    pub b_tokens: i128,
+    /// The status to insert. Discovery inserts `pending` or `skipped`.
+    pub status: String,
+    /// Why, when the row is already terminal.
+    pub detail: Option<String>,
+}
+
+impl Store {
+    /// Fills that were recorded and have no swap row yet. An armed fill
+    /// with no transaction hash is not here: there is nothing to key a
+    /// swap on until the hash is attached.
+    pub async fn fills_awaiting_swap(&self) -> Result<Vec<UnswappedFill>, StoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot
+               FROM fills f
+               WHERE (f.dry_run OR f.tx_hash IS NOT NULL)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM swaps s
+                     WHERE s.fill_key = CASE
+                         WHEN f.dry_run THEN 'dry-run:' || f.id::text
+                         ELSE f.tx_hash
+                     END
+                 )
+               ORDER BY f.id"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(UnswappedFill {
+                    id: row.id,
+                    tx_hash: row.tx_hash,
+                    pool: row.pool,
+                    dry_run: row.dry_run,
+                    bid: asset_amounts_from_json(&row.bid, "bid")?,
+                    lot: asset_amounts_from_json(&row.lot, "lot")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Inserts every row, ignoring a key that already exists. One
+    /// transaction, so a crash does not leave a fill half-recorded and
+    /// therefore undiscoverable.
+    pub async fn insert_swaps(&self, swaps: &[NewSwap]) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        for swap in swaps {
+            sqlx::query!(
+                "INSERT INTO swaps
+                     (fill_key, pool, asset_in, asset_out, b_tokens, status, detail)
+                 VALUES ($1, $2, $3, $4, $5::text::numeric, $6, $7)
+                 ON CONFLICT (fill_key, asset_in) DO NOTHING",
+                swap.fill_key,
+                swap.pool,
+                swap.asset_in,
+                swap.asset_out,
+                swap.b_tokens.to_string(),
+                swap.status,
+                swap.detail,
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Swaps still to be quoted or submitted, oldest first.
+    pub async fn pending_swaps(&self) -> Result<Vec<SwapRow>, StoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT fill_key, pool, asset_in, asset_out,
+                      b_tokens::text AS "b_tokens!", status, attempts, waits,
+                      swap_tx_hash, detail
+               FROM swaps
+               WHERE status = 'pending'
+               ORDER BY created_at, fill_key, asset_in"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                swap_row(
+                    row.fill_key,
+                    row.pool,
+                    row.asset_in,
+                    row.asset_out,
+                    &row.b_tokens,
+                    row.status,
+                    row.attempts,
+                    row.waits,
+                    row.swap_tx_hash,
+                    row.detail,
+                )
+            })
+            .collect()
+    }
+
+    /// Swaps that were claimed for submission and have not reached a
+    /// terminal status. A row with no hash was claimed and then the
+    /// process stopped before the outcome was recorded.
+    pub async fn submitted_swaps(&self) -> Result<Vec<SwapRow>, StoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT fill_key, pool, asset_in, asset_out,
+                      b_tokens::text AS "b_tokens!", status, attempts, waits,
+                      swap_tx_hash, detail
+               FROM swaps
+               WHERE status = 'submitted'
+               ORDER BY created_at, fill_key, asset_in"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                swap_row(
+                    row.fill_key,
+                    row.pool,
+                    row.asset_in,
+                    row.asset_out,
+                    &row.b_tokens,
+                    row.status,
+                    row.attempts,
+                    row.waits,
+                    row.swap_tx_hash,
+                    row.detail,
+                )
+            })
+            .collect()
+    }
+
+    /// Claims a pending swap for submission: `pending` becomes `submitted`
+    /// and `attempts` grows by one. `None` when the row was no longer
+    /// pending, which is what makes a second claim a no-op.
+    pub async fn claim_swap(
+        &self,
+        fill_key: &str,
+        asset_in: &str,
+    ) -> Result<Option<i32>, StoreError> {
+        let row = sqlx::query!(
+            "UPDATE swaps
+             SET status = 'submitted', attempts = attempts + 1, updated_at = now()
+             WHERE fill_key = $1 AND asset_in = $2 AND status = 'pending'
+             RETURNING attempts",
+            fill_key,
+            asset_in,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| row.attempts))
+    }
+
+    /// Counts a quote that failed before anything was claimed. The row
+    /// stays `pending`. The new attempt count is what the caller compares
+    /// with its cap.
+    pub async fn note_swap_attempt(
+        &self,
+        fill_key: &str,
+        asset_in: &str,
+        detail: &str,
+    ) -> Result<i32, StoreError> {
+        let row = sqlx::query!(
+            "UPDATE swaps
+             SET attempts = attempts + 1, detail = $3, updated_at = now()
+             WHERE fill_key = $1 AND asset_in = $2 AND status = 'pending'
+             RETURNING attempts",
+            fill_key,
+            asset_in,
+            detail,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map_or(0, |row| row.attempts))
+    }
+
+    /// Counts a tick where the collateral was not yet spendable. Not an
+    /// attempt: the wallet is waiting on the unwind, and that is not a
+    /// failed swap.
+    pub async fn note_swap_wait(&self, fill_key: &str, asset_in: &str) -> Result<i32, StoreError> {
+        let row = sqlx::query!(
+            "UPDATE swaps
+             SET waits = waits + 1, updated_at = now()
+             WHERE fill_key = $1 AND asset_in = $2 AND status = 'pending'
+             RETURNING waits",
+            fill_key,
+            asset_in,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map_or(0, |row| row.waits))
+    }
+
+    /// Puts a claimed swap back to `pending` after a failure that sent
+    /// nothing. A row that already has a hash is left where it is: that
+    /// transaction may still land, and it is not sent again.
+    pub async fn release_swap(
+        &self,
+        fill_key: &str,
+        asset_in: &str,
+        detail: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query!(
+            "UPDATE swaps
+             SET status = 'pending', detail = $3, updated_at = now()
+             WHERE fill_key = $1 AND asset_in = $2
+               AND status = 'submitted' AND swap_tx_hash IS NULL",
+            fill_key,
+            asset_in,
+            detail,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Records the terminal status, and the transaction hash when there is
+    /// one. Used for `completed`, `skipped`, `logged` and `failed`, and for
+    /// attaching a hash to a `submitted` row whose outcome is still unknown.
+    pub async fn finish_swap(
+        &self,
+        fill_key: &str,
+        asset_in: &str,
+        status: &str,
+        swap_tx_hash: Option<&str>,
+        detail: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query!(
+            "UPDATE swaps
+             SET status = $3, swap_tx_hash = $4, detail = $5, updated_at = now()
+             WHERE fill_key = $1 AND asset_in = $2",
+            fill_key,
+            asset_in,
+            status,
+            swap_tx_hash,
+            detail,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_row(
+    fill_key: String,
+    pool: String,
+    asset_in: String,
+    asset_out: String,
+    b_tokens: &str,
+    status: String,
+    attempts: i32,
+    waits: i32,
+    swap_tx_hash: Option<String>,
+    detail: Option<String>,
+) -> Result<SwapRow, StoreError> {
+    Ok(SwapRow {
+        fill_key,
+        pool,
+        asset_in,
+        asset_out,
+        b_tokens: decimal(Some(b_tokens), "b_tokens")?,
+        status,
+        attempts,
+        waits,
+        swap_tx_hash,
+        detail,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2415,6 +2741,58 @@ mod tests {
             .set_fill_plan(POOL, USER, AuctionType::UserLiquidation, None)
             .await
             .expect("gone"));
+        Ok(())
+    }
+
+    /// A swap is claimed once. A second claim does nothing, and a claim
+    /// that was failed closed cannot be released back to pending.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_swap_claim_is_not_repeated(db: sqlx::PgPool) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let id = store.record_fill(&sample_fill()).await.expect("record");
+        let key = format!("dry-run:{id}");
+        store
+            .insert_swaps(&[NewSwap {
+                fill_key: key.clone(),
+                pool: POOL.to_string(),
+                asset_in: "CLOT".to_string(),
+                asset_out: "CBID".to_string(),
+                b_tokens: 12,
+                status: "pending".to_string(),
+                detail: None,
+            }])
+            .await
+            .expect("insert");
+        assert!(
+            store.fills_awaiting_swap().await.expect("scan").is_empty(),
+            "a recorded swap is not discovered again"
+        );
+        assert_eq!(
+            store.claim_swap(&key, "CLOT").await.expect("claim"),
+            Some(1)
+        );
+        assert_eq!(store.claim_swap(&key, "CLOT").await.expect("again"), None);
+        assert!(store.pending_swaps().await.expect("pending").is_empty());
+        store
+            .finish_swap(&key, "CLOT", "failed", None, "outcome was never recorded")
+            .await
+            .expect("fail closed");
+        store
+            .release_swap(&key, "CLOT", "would retry")
+            .await
+            .expect("release of a failed row");
+        assert_eq!(
+            store
+                .claim_swap(&key, "CLOT")
+                .await
+                .expect("still not pending"),
+            None
+        );
+        let status = sqlx::query_scalar!("SELECT status FROM swaps WHERE fill_key = $1", key)
+            .fetch_one(store.pool())
+            .await
+            .expect("status");
+        assert_eq!(status, "failed");
         Ok(())
     }
 }

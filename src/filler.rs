@@ -93,6 +93,7 @@ use crate::metrics::{Attempt, Metrics, SkipLabel};
 use crate::notifier::{Delivery, Notification, NotificationKind, Notifier, Severity};
 use crate::queue::{QueueError, SubmissionQueue};
 use crate::store::{Store, StoreError, TrackedAuction};
+use crate::swap::SwapEngine;
 
 /// The whole of the auction, and the largest percent any plan may name.
 /// The executor's one re-plan is the only thing that lowers it (ruling
@@ -521,6 +522,9 @@ pub struct Filler<'a> {
     /// through it is a lock and an integer, and nothing it answers is
     /// read back by anything that plans, simulates or sends (spec §8).
     metrics: Arc<Metrics>,
+    /// Sells seized collateral after the unwind. `None` unless
+    /// `SWAP_ENABLED=true`, so a run that never set it does not quote.
+    swap: Option<SwapEngine>,
 }
 
 impl<'a> Filler<'a> {
@@ -551,7 +555,16 @@ impl<'a> Filler<'a> {
             inventory,
             notifier,
             metrics,
+            swap: None,
         }
+    }
+
+    /// The swaps pass. Absent unless the run enabled it, and every
+    /// existing caller of [`Filler::new`] stays on the disabled path.
+    #[must_use]
+    pub fn with_swap(mut self, engine: SwapEngine) -> Self {
+        self.swap = Some(engine);
+        self
     }
 
     /// One tick, per configured pool, in the six steps the module doc sets
@@ -602,6 +615,15 @@ impl<'a> Filler<'a> {
         }
         self.unwind_passes(&mut pass, execute, queue, shutdown)
             .await?;
+        // After the unwind, so a withdrawal landed on this same queue is
+        // in the wallet before a swap tries to spend it. A store failure
+        // ends the tick; every other swap failure is recorded on its own
+        // row and does not retry the fill. Absent when swaps are disabled.
+        if let Some(engine) = &self.swap {
+            engine
+                .pass(self.store, self.rpc, self.pools, queue, execute)
+                .await?;
+        }
         // Once per tick, after the unwind passes: a gauge, not an
         // accumulator, so what it reports is what this whole tick left
         // held rather than what any one plan took mid-walk.

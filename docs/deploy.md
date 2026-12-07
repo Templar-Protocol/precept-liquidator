@@ -271,6 +271,24 @@ everything else the filler spends. `check-config` and the run's own
 startup validation both check this wallet balance, and it is a startup
 *error* once armed (a warning in dry-run).
 
+**Selling the seized collateral is a separate opt-in.** `SWAP_ENABLED`
+defaults to false. Setting it asks Precept's swaps API
+(`SWAP_API_URL`, default `https://api.precept.templarfi.org`,
+`POST /v1/swaps/stellar/quote`) to sell withdrawn collateral for the
+pool's bid asset and submits the checked transaction with the filler
+key. `SWAP_API_KEY` is required and is sent as `X-API-Key`; it is not
+logged. The filler needs a trustline for the bid asset (USDC on the
+live markets): the API returns no transaction when it is missing, and
+the bot skips the swap rather than adding one. Native XLM is never
+sold below the greater of `SWAP_XLM_RESERVE` (default 5 XLM) and
+`XLM_FEE_RESERVE`. `SWAP_MAX_SLIPPAGE_BPS` (default 100) is taken off
+both the oracle value and the path quote, and the higher of those two
+floors is the minimum the transaction must pay; a path worse than the
+slipped oracle is not signed. `SWAP_MIN_VALUE_USD` (default 0, which
+disables it) leaves dust in the wallet. A dry run with the swap
+enabled quotes and logs the plan and does not sign. `check-config`
+prints the swap settings and that warning, and does not call the API.
+
 **`min_primary_collateral` is a separate check, on a different quantity,
 and funding the wallet does not satisfy it.** Once armed, `check-config`
 and startup also warn — never an error, either way — when each

@@ -293,3 +293,41 @@ interval crosses, which is not a readiness bound at all.
 `FAILURE_NOTIFICATION_COOLDOWN_HOURS` at `0` is refused for the matching
 reason on the notification side: it would suppress nothing, notifying on
 every tick.
+
+## 9. Swapping seized collateral
+
+Off unless `SWAP_ENABLED=true`. After a fill lands and the unwind has
+withdrawn the collateral to the filler's wallet, the bot asks Precept's
+swaps API (`POST /v1/swaps/stellar/quote` on `SWAP_API_URL`) to sell that
+collateral for the pool's bid asset. The service returns an unsigned
+transaction. The bot checks the source account, the assets, the amount,
+the minimum out and that every account the transaction names is the
+filler, then submits the operation on the filler's existing queue. It
+does not sign the envelope the service returned: that envelope's sequence
+number would race the queue.
+
+The minimum out is the stricter of the pool oracle and the path quote,
+each reduced by `SWAP_MAX_SLIPPAGE_BPS`. A path quote worse than the
+slipped oracle is not signed. Native XLM is never spent below the
+greater of `SWAP_XLM_RESERVE` and `XLM_FEE_RESERVE`. Collateral worth
+less than `SWAP_MIN_VALUE_USD` at the oracle is left in the wallet.
+
+A missing route, a missing trustline or a transaction that does not pass
+the check is skipped and reported (`swap_skipped`). The fill is not
+failed and not retried. A swap that was claimed and then lost — the
+process stopped before the outcome was recorded — is not sent again
+(`swap_failed`).
+
+`SWAP_ENABLED=true` with `ALERT_ONLY=true` is a startup error: alert-only
+does not start the filler. `SWAP_ENABLED=true` with `DRY_RUN=true` is
+allowed. `check-config` warns that the bot will quote and log the plan
+and will not sign or submit it. `check-config` does not call the API.
+
+| Variable | Default | Constraint |
+|---|---|---|
+| `SWAP_ENABLED` | `false` | Only `true` or `false`. `true` requires `SWAP_API_KEY`, and refuses `ALERT_ONLY=true`. With `DRY_RUN=true` the bot quotes and logs and does not sign. |
+| `SWAP_API_URL` | `https://api.precept.templarfi.org` | `http` or `https`, with no userinfo. The quote path is `/v1/swaps/stellar/quote`. |
+| `SWAP_API_KEY` | unset | Secret, read from the environment only, sent as the `X-API-Key` header. Required when `SWAP_ENABLED=true`. Never logged. |
+| `SWAP_MAX_SLIPPAGE_BPS` | `100` | 1 to 5000. Applied to the oracle value and to the path quote; the higher floor is what the transaction must enforce. |
+| `SWAP_XLM_RESERVE` | `5` | Decimal XLM left unsold, in addition to never going below `XLM_FEE_RESERVE`. The floor is the greater of the two. |
+| `SWAP_MIN_VALUE_USD` | `0` | Oracle USD value below which a seized balance is not swapped. `0` disables the floor. |

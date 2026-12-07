@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE swaps\n             SET status = 'pending', detail = $3, updated_at = now()\n             WHERE fill_key = $1 AND asset_in = $2\n               AND status = 'submitted' AND swap_tx_hash IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0ad1884d2576e078c145d27d954a2c4f7382dfb5f50c67ee626499074979ee9"
+}

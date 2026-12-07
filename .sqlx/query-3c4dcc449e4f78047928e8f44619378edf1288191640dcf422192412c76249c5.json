@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot\n               FROM fills f\n               WHERE (f.dry_run OR f.tx_hash IS NOT NULL)\n                 AND NOT EXISTS (\n                     SELECT 1 FROM swaps s\n                     WHERE s.fill_key = CASE\n                         WHEN f.dry_run THEN 'dry-run:' || f.id::text\n                         ELSE f.tx_hash\n                     END\n                 )\n               ORDER BY f.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "fills",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tx_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "fills",
+            "name": "tx_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "pool",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "fills",
+            "name": "pool"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "dry_run",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "fills",
+            "name": "dry_run"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "bid",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "fills",
+            "name": "bid"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "lot",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "fills",
+            "name": "lot"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3c4dcc449e4f78047928e8f44619378edf1288191640dcf422192412c76249c5"
+}

@@ -66,6 +66,7 @@ pub mod notifier;
 pub mod queue;
 pub mod service;
 pub mod store;
+pub mod swap;
 pub mod tracker;
 
 /// The committed mainnet snapshot the `chain::xdr` codec tests read.

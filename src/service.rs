@@ -135,8 +135,8 @@ use crate::chain::rpc::RpcClient;
 use crate::chain::xdr::{PoolEvent, PoolStatus};
 use crate::chain::{ChainError, Network, Signer, Submitter, TxConfig, TxOutcome};
 use crate::config::{
-    refuse_alert_only, HttpConfig, PoolConfig, SeedConfig, ServiceConfig, Signers, SigningKeys,
-    TelegramConfig,
+    refuse_alert_only, swap_warnings, HttpConfig, PoolConfig, SeedConfig, ServiceConfig, Signers,
+    SigningKeys, SwapConfig, TelegramConfig,
 };
 use crate::executor::Executor;
 use crate::filler::{Filler, FillerConfig, FillerState};
@@ -151,6 +151,7 @@ use crate::notifier::{
 };
 use crate::queue::{run_queue, QueueError, SubmissionQueue};
 use crate::store::{events_cursor, CreationKind, Cursor, Store, StoreError, TrackedUser};
+use crate::swap::SwapEngine;
 use crate::tracker::{AnalyticsSeed, FileSeed, SeedSource, Tracker, TrackerError};
 use crate::LiquidatorError;
 
@@ -2853,6 +2854,7 @@ fn spawn_filler(
     queue: Option<SubmissionQueue>,
     notifier: Arc<Notifier>,
     metrics: Arc<Metrics>,
+    swap: SwapConfig,
     tick_rx: watch::Receiver<LedgerTick>,
     shutdown: &watch::Receiver<bool>,
 ) {
@@ -2861,6 +2863,7 @@ fn spawn_filler(
     let network = signing.network.clone();
     let tx_config = signing.tx_config;
     let signer = signing.signers.filler.clone();
+    let filler_address = signer.as_deref().map(|signer| signer.address().to_string());
     let native_asset = signing.native_asset.clone();
     let shutdown = shutdown.clone();
     tasks.spawn(async move {
@@ -2869,10 +2872,28 @@ fn spawn_filler(
             .as_deref()
             .map(|signer| Submitter::new(&rpc, &network, signer, tx_config));
         let executor = Executor::new(&store, submitter, dry_run);
-        let inventory = Inventory::new(native_asset, xlm_fee_reserve);
-        let filler = Filler::new(
-            &rpc, &store, &pools, config, executor, inventory, notifier, metrics,
+        let inventory = Inventory::new(native_asset.clone(), xlm_fee_reserve);
+        let mut filler = Filler::new(
+            &rpc,
+            &store,
+            &pools,
+            config,
+            executor,
+            inventory,
+            notifier.clone(),
+            metrics,
         );
+        if swap.enabled {
+            let engine = SwapEngine::try_new(
+                &swap,
+                filler_address,
+                network.passphrase.clone(),
+                native_asset,
+                xlm_fee_reserve,
+                notifier,
+            )?;
+            filler = filler.with_swap(engine);
+        }
         filler_loop(
             &filler,
             startup_delay_ledgers,
@@ -3046,6 +3067,7 @@ impl Service {
             validate_pools(&rpc, &config.pools, !config.alert_only).await?;
         let signing = SigningContext::from_config(config, keys)?;
         warnings.extend(validate_filler(&rpc, config, &signing).await?);
+        warnings.extend(swap_warnings(config));
         log_http(config.http);
         log_validation(config, &validations, &warnings);
         // Last, and after everything is reported: the credentials the run
@@ -3116,6 +3138,7 @@ impl Service {
         // not a full seed of every pool first.
         let signing = SigningContext::from_config(&config, keys)?;
         warnings.extend(validate_filler(&rpc, &config, &signing).await?);
+        warnings.extend(swap_warnings(&config));
         log_validation(&config, &validations, &warnings);
 
         // The run's one recorder and its one notifier, both built before
@@ -3264,6 +3287,7 @@ impl Service {
                 queues.filler,
                 Arc::clone(&notifier),
                 Arc::clone(&instruments.metrics),
+                config.swap.clone(),
                 tick_rx.clone(),
                 &shutdown_rx,
             );
@@ -3363,6 +3387,7 @@ impl Service {
         let (validations, mut warnings) = validate_pools(&rpc, &config.pools, false).await?;
         let signing = SigningContext::from_config(&config, keys)?;
         warnings.extend(validate_filler(&rpc, &config, &signing).await?);
+        warnings.extend(swap_warnings(&config));
         log_validation(&config, &validations, &warnings);
 
         let metrics = Arc::new(Metrics::new());
@@ -8488,6 +8513,15 @@ mod tests {
             notification_cooldown: std::time::Duration::from_hours(24),
             http: None,
             telegram: None,
+            swap: crate::config::SwapConfig {
+                enabled: false,
+                api_url: "https://api.precept.templarfi.org".to_string(),
+                api_key: None,
+                max_slippage_bps: 100,
+                xlm_reserve: 50_000_000,
+                min_value_usd: 0,
+                dry_run,
+            },
         }
     }
 
