@@ -626,12 +626,14 @@ pub struct ServiceConfig {
     /// decimals. Strictly above the liquidation threshold and strictly
     /// below [`Self::scan_health_factor`].
     pub warn_health_factor: i128,
-    /// Priced borrow, in USD at 7 decimals (`ALERT_MIN_BORROW_USD`), that
-    /// `position_eligible` and `position_approaching` require. Zero sends
-    /// both for every position in the health-factor band. A positive value
-    /// is scaled by `10^oracle_decimals` and compared, strictly greater
-    /// than, with the integer sum of priced debt. The pool oracle's unit
-    /// is treated as USD. It never changes a liquidation decision.
+    /// Priced borrow floor, in USD at 7 decimals (`ALERT_MIN_BORROW_USD`),
+    /// for `position_eligible` and `position_approaching`. Zero sends both
+    /// for every position in the health-factor band. A positive value is
+    /// scaled by `10^oracle_decimals` and suppresses the alert when every
+    /// liability is priced and the integer sum of priced debt is at or
+    /// under that threshold; unpriced liabilities and overflow still alert.
+    /// The pool oracle's unit is treated as USD. It never changes a
+    /// liquidation decision.
     pub alert_min_borrow_usd: i128,
     /// The health factor a liquidation aims to leave the borrower at, 7
     /// decimals.
@@ -868,17 +870,18 @@ pub struct Args {
     #[arg(long, env = "LIQ_WARN_HF_THRESHOLD", default_value = "1.01")]
     pub liq_warn_hf_threshold: Decimal7,
 
-    /// Priced borrow, in USD, that a position must exceed before
-    /// `position_eligible` or `position_approaching` is sent.
+    /// Priced borrow floor, in USD, for `position_eligible` and
+    /// `position_approaching` alerts.
     ///
     /// Zero, the default, alerts every position in the health-factor band.
-    /// A positive amount is scaled by `10^oracle_decimals` and compared
-    /// with the integer sum of priced debt; the alert is sent only when
-    /// that sum is strictly greater. The pool oracle's unit is treated as
-    /// USD. A liability with no price, or a sum or scale that overflows,
-    /// does not suppress the alert. Negative and non-finite values are
-    /// refused at parse rather than clamped. This floor does not change
-    /// who is liquidated, which auction is created, or what is filled.
+    /// A positive amount is scaled by `10^oracle_decimals` and suppresses
+    /// the alert only when every liability is priced and the integer sum
+    /// of priced debt is at or under that floor. The pool oracle's unit is
+    /// treated as USD. A liability with no price, or a sum or scale that
+    /// overflows, does not suppress the alert. Negative and non-finite
+    /// values are refused at parse rather than clamped. This floor does
+    /// not change who is liquidated, which auction is created, or what is
+    /// filled.
     #[arg(
         long,
         env = "ALERT_MIN_BORROW_USD",

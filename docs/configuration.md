@@ -36,7 +36,7 @@ also works as a bare command-line switch: `--dry-run` alone means `true`.
 | Variable | Default | Constraint |
 |---|---|---|
 | `DRY_RUN` | `true` | Only `true` or `false` (exact match) parses. `false` requires `FILLER_SECRET_KEY` to be set. |
-| `ALERT_ONLY` | `false` | Only `true` or `false`. `true` requires `DRY_RUN=true` and refuses `FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY`. The auctioneer, filler, unwind and submission queues are not started. A borrower at or below `LIQ_HF_THRESHOLD` raises `position_eligible`, and one above that and at or below `LIQ_WARN_HF_THRESHOLD` raises `position_approaching`, through the existing notifier, in this mode and in a normal run. The two kinds do not share a cooldown. |
+| `ALERT_ONLY` | `false` | Only `true` or `false`. `true` requires `DRY_RUN=true` and refuses `FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY`. The auctioneer, filler, unwind and submission queues are not started. A borrower at or below `LIQ_HF_THRESHOLD` raises `position_eligible`, and one above that and at or below `LIQ_WARN_HF_THRESHOLD` raises `position_approaching`, through the existing notifier, in this mode and in a normal run; a positive `ALERT_MIN_BORROW_USD` suppresses both when every liability is priced and total priced borrow is at or under the floor. The two kinds do not share a cooldown. |
 | `FILLER_SECRET_KEY` | unset | Secret, read from the environment only — never a `clap` argument, so it never appears in argv. Parsed at startup whether or not it signs anything. |
 | `AUCTIONEER_SECRET_KEY` | unset | Secret, same as above. Unset, the auctioneer signs with `FILLER_SECRET_KEY` instead, through the one submission queue that key needs. |
 | `STARTUP_DELAY_LEDGERS` | `0` | Ledgers the chain must advance past the first tick a task sees before that task submits anything. The auctioneer and the filler each count their own. |
@@ -186,7 +186,7 @@ which waits for the ledger the bid is gone) or `earliest-profitable`
 | `SCAN_HF_THRESHOLD` | `1.2` | The health factor the full scan reports below (strictly). Must sit strictly above `LIQ_HF_THRESHOLD` (see below). |
 | `LIQ_HF_THRESHOLD` | `0.998` | The health factor at or below which a borrower is liquidatable. Below the contract's own strict threshold of `1.0` on purpose, to absorb rounding and the interest accrued between planning and execution. |
 | `LIQ_WARN_HF_THRESHOLD` | `1.01` | The health factor at or below which a borrower who is not yet liquidatable raises `position_approaching`. Strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`. |
-| `ALERT_MIN_BORROW_USD` | `0` | USD of priced borrow a position must exceed before `position_eligible` or `position_approaching` is sent. `0` alerts every position in the health-factor band. Strictly greater than, in the pool oracle's integer units after scaling by `10^oracle_decimals`. The oracle's unit is treated as USD. A negative or non-finite value is refused. An unpriced liability, or an overflow, does not suppress the alert. |
+| `ALERT_MIN_BORROW_USD` | `0` | USD floor for `position_eligible` and `position_approaching` alerts. `0` alerts every position in the health-factor band. A positive value is scaled by `10^oracle_decimals` and suppresses the alert when every liability is priced and the integer sum of priced debt is at or under that floor. The oracle's unit is treated as USD. A negative or non-finite value is refused. An unpriced liability, or an overflow, does not suppress the alert. |
 | `SEED_URL` | `https://api.precept.templarfi.org` | The analytics API the tracker seeds its initial tracked-user set from — Precept's public one by default, which lists mainnet markets only, refreshed hourly. An empty value disables it, leaving `SEED_FILE` and any pool's `seed_file` (if set) as the seed sources. |
 | `SEED_HF_MAX` | `10` | Only accounts at or below this health factor are seeded. |
 | `SEED_FILE` | unset | Path to a static file of pool-to-account lists; supplements or substitutes `SEED_URL`. |
@@ -210,20 +210,21 @@ positive value suppresses `position_eligible` and `position_approaching`
 when every liability has an oracle price and the sum of `price × amount`
 (debt rounds up, the same figure the alert text labels `oracle`) is at
 or under the floor. The comparison is strict, in integer oracle units:
-the USD amount is parsed at 7 decimal places, scaled by
-`10^oracle_decimals`, and the alert is sent only when priced borrow is
-greater than that. This knob treats the pool oracle's unit as USD.
-Precept's live markets quote in dollars, so a dollar floor matches the
-number an operator means; a pool whose oracle used another unit would
-be filtering on that unit under a dollar name. A liability with no
-price, or a sum or a scale that does not fit in 128 bits, does not
-suppress the alert — a missing price must not hide a position that may
-be large. The suppression writes no notification and no pending retry,
-so it does not start that kind's cooldown, and a later borrow above the
-floor can still alert. It does not change the liquidation decision, the
-auction that is created, the fill, or the unwind. A negative or
-non-finite value (`inf`, `nan`) is refused at startup rather than
-clamped. The resolved configuration prints it; it is not a secret.
+the USD amount is parsed at 7 decimal places and scaled by
+`10^oracle_decimals`, and the alert is suppressed only when every
+liability is priced and priced borrow is at or under that amount. A
+liability without a price, or a sum or scale that does not fit in 128
+bits, is not suppressed — a missing price must not hide a position that
+may be large. This knob treats the pool oracle's unit as USD. Precept's
+live markets quote in dollars, so a dollar floor matches the number an
+operator means; a pool whose oracle used another unit would be filtering
+on that unit under a dollar name. The suppression clears any stale
+pending retry and writes no notification, so it does not start that
+kind's cooldown, and a later borrow above the floor can still alert. It
+does not change the liquidation decision, the auction that is created,
+the fill, or the unwind. A negative or non-finite value (`inf`, `nan`)
+is refused at startup rather than clamped. The resolved configuration
+prints it; it is not a secret.
 
 `SEED_FILE`, when given, is TOML: one `[accounts]` table mapping pool
 address to a list of account addresses to seed for that pool
