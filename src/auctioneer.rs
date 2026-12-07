@@ -969,8 +969,9 @@ impl<'a> Auctioneer<'a> {
     /// [`Notifier::notify`]. Priced borrow at or under the floor clears
     /// any stale entry waiting in `pending_alerts` and returns without
     /// notifying, so the kind's cooldown is not started and a later borrow
-    /// above the floor can still alert. An unpriced liability, or a scale
-    /// or sum that overflows, does not suppress the alert. Zero leaves
+    /// above the floor can still alert. An unpriced liability, or a
+    /// liability amount, scale or sum that overflows, does not suppress
+    /// the alert. Zero leaves
     /// both alerts as they were. `Auctioneer::decide_one` is not this
     /// function's to change.
     ///

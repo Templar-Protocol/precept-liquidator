@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every tracked position, sends alerts and exits. Cooldowns are stored in
   Postgres and the pass holds an advisory lock.
 
+### Security
+
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650):
+  `RawValue` read from a `Map` skipped validation, and parsing a `Value`
+  from untrusted input could overflow the stack. The bot parses JSON from
+  the RPC, the analytics API and Telegram, so it moves off the affected
+  release.
+
 ## [0.2.0] - 2026-11-12
 
 The first published release. `0.1.0` below was cut but never tagged, so

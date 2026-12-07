@@ -213,9 +213,9 @@ or under the floor. The comparison is strict, in integer oracle units:
 the USD amount is parsed at 7 decimal places and scaled by
 `10^oracle_decimals`, and the alert is suppressed only when every
 liability is priced and priced borrow is at or under that amount. A
-liability without a price, a liability whose amount cannot be valued,
-or a sum or scale that does not fit in 128 bits, is not suppressed — a missing price must not hide a position that
-may be large. This knob treats the pool oracle's unit as USD. Precept's
+liability without a price, or a liability amount, sum or scale that
+does not fit in 128 bits, is not suppressed — a missing price must not
+hide a position that may be large. This knob treats the pool oracle's unit as USD. Precept's
 live markets quote in dollars, so a dollar floor matches the number an
 operator means; a pool whose oracle used another unit would be filtering
 on that unit under a dollar name. The suppression clears any stale

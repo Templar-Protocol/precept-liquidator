@@ -851,8 +851,8 @@ pub struct Args {
     /// A positive amount is scaled by `10^oracle_decimals` and suppresses
     /// the alert only when every liability is priced and the integer sum
     /// of priced debt is at or under that floor. The pool oracle's unit is
-    /// treated as USD. A liability with no price, or a sum or scale that
-    /// overflows, does not suppress the alert. Negative and non-finite
+    /// treated as USD. A liability with no price, or a liability amount,
+    /// sum or scale that overflows, does not suppress the alert. Negative and non-finite
     /// values are refused at parse rather than clamped. This floor does
     /// not change who is liquidated, which auction is created, or what is
     /// filled.
