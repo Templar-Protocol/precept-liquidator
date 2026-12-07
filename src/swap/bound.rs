@@ -223,6 +223,22 @@ mod tests {
     }
 
     #[test]
+    fn earnusdc_and_dejaaa_are_not_seven_decimals() {
+        // 1.0 of a 13-decimal token (earnUSDC) priced at $1, bought as
+        // 7-decimal USDC at $1, is 1.0 USDC. The same for 18-decimal
+        // deJAAA. The amount sent to the quote is the token's own base
+        // units; the oracle scale is applied separately.
+        let usdc = 10_000_000_i128;
+        let price = 10_000_000_i128;
+        let earn = 10_000_000_000_000_i128;
+        let earn_usdc = dest_min(earn, price, earn, price, usdc, usdc, 100).unwrap();
+        assert_eq!(earn_usdc.oracle_out, usdc);
+        let eighteen = 1_000_000_000_000_000_000_i128;
+        let dejaaa = dest_min(eighteen, price, eighteen, price, usdc, usdc, 100).unwrap();
+        assert_eq!(dejaaa.oracle_out, usdc);
+    }
+
+    #[test]
     fn a_different_decimal_scale_is_not_assumed_to_be_seven() {
         // Collateral has 7 decimals, the bid asset has 6, prices are the
         // oracle's 7-decimal quote of one whole token. 1.0 collateral at

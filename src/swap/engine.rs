@@ -55,8 +55,9 @@ const WAIT_NOTICE: i32 = 12;
 /// Quotes the swaps API and submits what it builds on the filler's queue.
 pub struct SwapEngine {
     client: SwapClient,
-    /// The filler's `G…` address. Absent in a dry run that has no key,
-    /// which can still quote and log.
+    /// The filler's `G…` address. A dry run sends it as `sourceAccount`
+    /// so the service builds a transaction to validate. Absent, a dry
+    /// run skips the swap.
     filler: Option<String>,
     network_passphrase: String,
     /// The native SAC, so XLM is requested as `native` and the reserve
@@ -119,9 +120,10 @@ impl SwapEngine {
     /// row of this mode.
     ///
     /// `execute` is the filler's startup gate. Before it opens, an armed
-    /// bot leaves rows pending and sends nothing. A dry run quotes and
-    /// logs once the gate is irrelevant to it: it logs whether or not
-    /// `execute` is set, and never submits.
+    /// bot leaves rows pending and sends nothing. A dry run asks for the
+    /// filler's unsigned transaction, runs the same check a signature
+    /// would, logs that, and never submits. It does this whether or not
+    /// `execute` is set.
     ///
     /// # Errors
     ///
@@ -407,8 +409,23 @@ impl SwapEngine {
             );
             return Ok(());
         }
+        if self.dry_run && self.filler.is_none() {
+            return self
+                .skip(
+                    store,
+                    row,
+                    "dry run has no filler account, so no transaction was built",
+                )
+                .await;
+        }
         let submit = execute && !self.dry_run && queue.is_some() && self.filler.is_some();
-        let source = if submit { self.filler.as_deref() } else { None };
+        // A dry run sends the filler as sourceAccount too, so the service
+        // builds the same unsigned transaction an armed run would sign.
+        let source = if self.dry_run || submit {
+            self.filler.as_deref()
+        } else {
+            None
+        };
         let quote = match self
             .client
             .quote(
@@ -423,7 +440,13 @@ impl SwapEngine {
             Ok(quote) => quote,
             Err(error) => return self.quote_failed(store, row, &error).await,
         };
-        let quote = match self.align_quote(row, amount, quote) {
+        let quote = match self.align_quote(
+            row,
+            amount,
+            quote,
+            reserve.config.decimals,
+            out_reserve.config.decimals,
+        ) {
             Ok(quote) => quote,
             Err(reason) => return self.skip(store, row, &reason).await,
         };
@@ -439,7 +462,15 @@ impl SwapEngine {
             Err(reason) => return self.skip(store, row, &reason).await,
         };
         let (quote, tightened) = match self
-            .tighten(row, amount, source, quote, &initial_bound)
+            .tighten(
+                row,
+                amount,
+                source,
+                quote,
+                &initial_bound,
+                reserve.config.decimals,
+                out_reserve.config.decimals,
+            )
             .await
         {
             Ok(pair) => pair,
@@ -479,28 +510,85 @@ impl SwapEngine {
             dest_min = bound.required,
             path = quote.path,
             source = quote.source,
-            dry_run = !submit,
+            dry_run = self.dry_run,
             "swap planned"
         );
+        if self.dry_run {
+            return self
+                .record_dry_run(store, row, amount, &quote, bound.required)
+                .await;
+        }
         if !submit {
-            if self.dry_run {
-                store
-                    .finish_swap(
-                        &row.fill_key,
-                        &row.asset_in,
-                        LOGGED,
-                        None,
-                        &format!(
-                            "dry run: out {} min {} via {}",
-                            quote.amount_out, bound.required, quote.path
-                        ),
-                    )
-                    .await?;
-            }
             return Ok(());
         }
         self.submit(store, row, amount, &quote, bound.required, balances, queue)
             .await
+    }
+
+    /// Checks the unsigned transaction a dry run had built, logs that it
+    /// passed, and stores the row as logged. Nothing is signed or enqueued.
+    async fn record_dry_run(
+        &self,
+        store: &Store,
+        row: &SwapRow,
+        amount: i128,
+        quote: &SwapQuote,
+        dest_min: i128,
+    ) -> Result<(), StoreError> {
+        let Some(filler) = &self.filler else {
+            return self
+                .skip(
+                    store,
+                    row,
+                    "dry run has no filler account, so no transaction was built",
+                )
+                .await;
+        };
+        let Some(built) = &quote.transaction else {
+            return self
+                .skip(store, row, "the quote built no transaction")
+                .await;
+        };
+        if let Err(error) = check::verify_swap(
+            &built.xdr,
+            &ExpectedSwap {
+                network_passphrase: &self.network_passphrase,
+                quoted_passphrase: &built.network_passphrase,
+                source: &quote.source,
+                filler,
+                asset_in: &row.asset_in,
+                asset_out: &row.asset_out,
+                amount_in: amount,
+                amount_out_min: quote.amount_out_min,
+                dest_min,
+            },
+        ) {
+            return self.skip(store, row, &verify_text(&error)).await;
+        }
+        tracing::info!(
+            pool = row.pool,
+            asset_in = row.asset_in,
+            asset_out = row.asset_out,
+            amount,
+            amount_out = quote.amount_out,
+            dest_min,
+            path = quote.path,
+            source = quote.source,
+            "dry-run swap transaction validated"
+        );
+        store
+            .finish_swap(
+                &row.fill_key,
+                &row.asset_in,
+                LOGGED,
+                None,
+                &format!(
+                    "dry run: validated, out {} min {} via {}",
+                    quote.amount_out, dest_min, quote.path
+                ),
+            )
+            .await?;
+        Ok(())
     }
 
     fn compute_bound(
@@ -536,6 +624,8 @@ impl SwapEngine {
         row: &SwapRow,
         amount: i128,
         quote: SwapQuote,
+        decimals_in: u32,
+        decimals_out: u32,
     ) -> Result<SwapQuote, String> {
         if quote.needs_trustline {
             return Err(
@@ -544,6 +634,11 @@ impl SwapEngine {
         }
         if quote.asset_in_contract != row.asset_in || quote.asset_out_contract != row.asset_out {
             return Err("the quote priced different assets than the fill".to_string());
+        }
+        if quote.asset_in_decimals != decimals_in || quote.asset_out_decimals != decimals_out {
+            return Err(
+                "the quote's decimals do not match the pool reserve's own decimals".to_string(),
+            );
         }
         if quote.amount_in != amount {
             return Err("the quote priced a different amount than the wallet can sell".to_string());
@@ -560,6 +655,7 @@ impl SwapEngine {
     /// Re-quotes once, tighter, when the service's minimum is under the
     /// floor this bot will sign. The floor itself does not change. Returns
     /// whether a tighter re-quote was issued.
+    #[allow(clippy::too_many_arguments)]
     async fn tighten(
         &self,
         row: &SwapRow,
@@ -567,6 +663,8 @@ impl SwapEngine {
         source: Option<&str>,
         quote: SwapQuote,
         bound: &DestMin,
+        decimals_in: u32,
+        decimals_out: u32,
     ) -> Result<(SwapQuote, bool), TightenError> {
         if quote.amount_out_min >= bound.required {
             return Ok((quote, false));
@@ -593,7 +691,7 @@ impl SwapEngine {
             .await
             .map_err(TightenError::Quote)?;
         let quote = self
-            .align_quote(row, amount, quote)
+            .align_quote(row, amount, quote, decimals_in, decimals_out)
             .map_err(TightenError::Skip)?;
         Ok((quote, true))
     }
@@ -1114,6 +1212,68 @@ mod tests {
             .await
             .expect("pending")
             .is_empty());
+    }
+
+    /// A dry run validates the unsigned transaction and does not submit it.
+    /// A transaction that fails the check is skipped, with no hash.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_dry_run_validates_and_does_not_submit(db: sqlx::PgPool) {
+        let store = Store::from_pool(db);
+        store
+            .insert_swaps(&[NewSwap {
+                fill_key: "dry-run:1".to_string(),
+                pool: "POOL".to_string(),
+                asset_in: "CLOT".to_string(),
+                asset_out: "CBID".to_string(),
+                b_tokens: 12,
+                dry_run: true,
+                status: "pending".to_string(),
+                detail: None,
+            }])
+            .await
+            .expect("insert");
+        let mut engine = test_engine("http://127.0.0.1:9".to_string(), true);
+        let filler = crate::chain::signer::Signer::from_secret(
+            &stellar_strkey::ed25519::PrivateKey(
+                ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]).to_bytes(),
+            )
+            .to_string(),
+        )
+        .expect("filler");
+        engine.filler = Some(filler.address().to_string());
+        let mut pending = store.pending_swaps(true).await.expect("pending");
+        let row = pending.pop().expect("row");
+        let quote = SwapQuote {
+            asset_in_contract: row.asset_in.clone(),
+            asset_in_decimals: 7,
+            asset_out_contract: row.asset_out.clone(),
+            asset_out_decimals: 7,
+            amount_in: 5_000_000,
+            amount_out: 4_100_000,
+            amount_out_min: 4_000_000,
+            source: "aquarius".to_string(),
+            path: "CLOT -> CBID".to_string(),
+            slippage_bps: 100,
+            transaction: Some(crate::swap::api::BuiltTransaction {
+                xdr: "AAAA".to_string(),
+                network_passphrase: "Standalone Network ; February 2017".to_string(),
+            }),
+            needs_trustline: false,
+        };
+        engine
+            .record_dry_run(&store, &row, quote.amount_in, &quote, 3_900_000)
+            .await
+            .expect("recorded");
+        let (status, hash, detail): (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT status, swap_tx_hash, detail FROM swaps WHERE fill_key = 'dry-run:1'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .expect("row");
+        assert_eq!(status, "skipped");
+        assert!(hash.is_none());
+        let detail = detail.expect("detail");
+        assert!(detail.contains("could not be decoded"), "{detail}");
     }
 
     /// An armed engine never discovers historical dry-run fills and never

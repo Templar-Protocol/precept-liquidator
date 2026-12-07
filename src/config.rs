@@ -1515,8 +1515,8 @@ fn check_swap_url(url: &str) -> Result<(), LiquidatorError> {
 pub fn swap_warnings(config: &ServiceConfig) -> Vec<String> {
     if config.swap.enabled && config.dry_run {
         vec![
-            "SWAP_ENABLED is set with DRY_RUN: quotes are logged and nothing is signed \
-              or submitted"
+            "SWAP_ENABLED is set with DRY_RUN: the unsigned transaction is validated \
+              and logged, and nothing is signed or submitted"
                 .to_string(),
         ]
     } else {

@@ -289,9 +289,12 @@ sold below the greater of `SWAP_XLM_RESERVE` (default 5 XLM) and
 both the oracle value and the path quote, and the higher of those two
 floors is the minimum the transaction must pay; a path worse than the
 slipped oracle is not signed. `SWAP_MIN_VALUE_USD` (default 0, which
-disables it) leaves dust in the wallet. A dry run with the swap
-enabled quotes and logs the plan and does not sign. `check-config`
-prints the swap settings and that warning, and does not call the API.
+disables it) leaves dust in the wallet. Amounts are each token's own
+base units: earnUSDC has 13 decimals and deJAAA has 18, and a quote
+whose decimals do not match the pool reserve is skipped. A dry run
+with the filler account set asks the API to build the unsigned
+transaction, validates it, and does not sign. `check-config` prints
+the swap settings and that warning, and does not call the API.
 
 **`min_primary_collateral` is a separate check, on a different quantity,
 and funding the wallet does not satisfy it.** Once armed, `check-config`

@@ -184,6 +184,13 @@ pub fn verify_swap(xdr: &str, expected: &ExpectedSwap<'_>) -> Result<Operation, 
 }
 
 /// Aquarius `swap_chained(user, swaps_chain, token_in, in_amount: u128, out_min: u128)`.
+///
+/// `in_amount` and `out_min` are `u128`, as
+/// `services/swaps/internal/adapter/stellardex/aquarius/encode.go` encodes
+/// them (`stellarrpc.U128Val`). An `i128` in either position is refused.
+/// The nested token `transfer` stays `i128`: that is the SEP-41 amount,
+/// and Sushi (`I128Val` on `amount_in` / `amount_out_minimum`) and
+/// Soroswap (`I128Val` on both router amounts) keep `i128` throughout.
 fn verify_aquarius(
     invoke: &InvokeContractArgs,
     subs: &[SorobanAuthorizedInvocation],
@@ -884,6 +891,142 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(checked.body, OperationBody::InvokeHostFunction(_)));
+    }
+
+    #[test]
+    fn an_i128_aquarius_amount_is_rejected() {
+        let filler = signer();
+        let asset_in = contract(1);
+        let asset_out = contract(3);
+        let hop = sc_vec(vec![
+            sc_vec(vec![
+                address(&asset_in).unwrap(),
+                address(&asset_out).unwrap(),
+            ]),
+            ScVal::Bytes(ScBytes(BytesM::try_from(vec![0xaa; 32]).unwrap())),
+            address(&asset_out).unwrap(),
+        ]);
+        let aquarius = invoke_args(
+            AQUARIUS_ROUTER,
+            "swap_chained",
+            vec![
+                address(filler.address()).unwrap(),
+                sc_vec(vec![hop]),
+                address(&asset_in).unwrap(),
+                i128_val(5_000_000),
+                i128_val(4_000_000),
+            ],
+        );
+        let xdr = envelope(
+            &filler,
+            op_with_auth(
+                aquarius,
+                vec![transfer_auth(
+                    &asset_in,
+                    filler.address(),
+                    AQUARIUS_ROUTER,
+                    5_000_000,
+                )],
+            ),
+        );
+        assert_eq!(
+            verify_swap(
+                &xdr,
+                &expected(
+                    "aquarius",
+                    filler.address(),
+                    &asset_in,
+                    &asset_out,
+                    PASSPHRASE
+                ),
+            )
+            .unwrap_err(),
+            VerifyError::Contents
+        );
+    }
+
+    #[test]
+    fn a_u128_sushi_amount_is_rejected() {
+        let filler = signer();
+        let asset_in = contract(1);
+        let asset_out = contract(3);
+        let params = sc_map(vec![
+            ("amount_in", u128_val(5_000_000)),
+            ("amount_out_minimum", u128_val(4_000_000)),
+            ("deadline", ScVal::U64(1_800_000_000)),
+            ("fee", ScVal::U32(3_000)),
+            ("recipient", address(filler.address()).unwrap()),
+            ("sender", address(filler.address()).unwrap()),
+            ("sqrt_price_limit_x96", u128_val(0)),
+            ("token_in", address(&asset_in).unwrap()),
+            ("token_out", address(&asset_out).unwrap()),
+        ]);
+        let hints = sc_map(vec![
+            ("checkpoint", ScVal::U32(1)),
+            ("checkpoint_min", ScVal::U32(0)),
+            ("slot", u128_val(10)),
+        ]);
+        let sushi = invoke_args(
+            SUSHI_ROUTER,
+            "swap_exact_input_single_hints",
+            vec![params, hints],
+        );
+        let xdr = envelope(&filler, op_with_auth(sushi, vec![]));
+        assert_eq!(
+            verify_swap(
+                &xdr,
+                &expected("sushi", filler.address(), &asset_in, &asset_out, PASSPHRASE),
+            )
+            .unwrap_err(),
+            VerifyError::Contents
+        );
+    }
+
+    #[test]
+    fn a_u128_soroswap_amount_is_rejected() {
+        let filler = signer();
+        let asset_in = contract(1);
+        let asset_out = contract(3);
+        let soroswap = invoke_args(
+            SOROSWAP_ROUTER,
+            "swap_exact_tokens_for_tokens",
+            vec![
+                u128_val(5_000_000),
+                u128_val(4_000_000),
+                sc_vec(vec![
+                    address(&asset_in).unwrap(),
+                    address(&asset_out).unwrap(),
+                ]),
+                address(filler.address()).unwrap(),
+                ScVal::U64(1_800_000_000),
+            ],
+        );
+        let xdr = envelope(
+            &filler,
+            op_with_auth(
+                soroswap,
+                vec![transfer_auth(
+                    &asset_in,
+                    filler.address(),
+                    &contract(77),
+                    5_000_000,
+                )],
+            ),
+        );
+        assert_eq!(
+            verify_swap(
+                &xdr,
+                &expected(
+                    "soroswap",
+                    filler.address(),
+                    &asset_in,
+                    &asset_out,
+                    PASSPHRASE
+                ),
+            )
+            .unwrap_err(),
+            VerifyError::Contents
+        );
     }
 
     #[test]

@@ -19,14 +19,21 @@ use crate::config::Secret;
 const QUOTE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// One successful quote. Amounts are base units of the asset named beside
-/// them. `transaction` is absent when the request omitted `sourceAccount`,
-/// which is how a dry run asks for a path without having one built.
+/// them — the token's own `decimals()`, not a fixed 7. `transaction` is
+/// present when the request sent `sourceAccount`, which both an armed
+/// submit and a dry run do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapQuote {
     /// The contract the service priced as the asset sold.
     pub asset_in_contract: String,
+    /// `assetIn.decimals`. Base units of [`Self::amount_in`] are `10` to
+    /// this power. Classic assets and SACs are 7; a Soroban token is
+    /// whatever its `decimals()` returns.
+    pub asset_in_decimals: u32,
     /// The contract the service priced as the asset bought.
     pub asset_out_contract: String,
+    /// `assetOut.decimals`. Base units of the output amounts.
+    pub asset_out_decimals: u32,
     /// `best.amountIn`.
     pub amount_in: i128,
     /// `best.amountOut`.
@@ -251,6 +258,7 @@ struct RawQuote {
 #[serde(rename_all = "camelCase")]
 struct RawAsset {
     contract_id: String,
+    decimals: u32,
 }
 
 #[derive(Deserialize)]
@@ -295,7 +303,9 @@ impl RawQuote {
         });
         Ok(SwapQuote {
             asset_in_contract: self.asset_in.contract_id,
+            asset_in_decimals: self.asset_in.decimals,
             asset_out_contract: self.asset_out.contract_id,
+            asset_out_decimals: self.asset_out.decimals,
             amount_in: parse_units(&best.amount_in, "amountIn")?,
             amount_out: parse_units(&best.amount_out, "amountOut")?,
             amount_out_min: parse_units(&best.amount_out_min, "amountOutMin")?,
@@ -367,6 +377,8 @@ mod tests {
         assert_eq!(quote.amount_out, 9_900_000);
         assert_eq!(quote.amount_out_min, 9_801_000);
         assert_eq!(quote.asset_in_contract, "CAIN");
+        assert_eq!(quote.asset_in_decimals, 7);
+        assert_eq!(quote.asset_out_decimals, 7);
         assert_eq!(quote.source, "soroswap");
         assert_eq!(quote.path, "CAIN -> CAOUT");
         let tx = quote.transaction.expect("built");

@@ -70,7 +70,9 @@ to that wallet: everything but the primary asset, and the primary down to
 `min_primary_collateral`. It does not trade one asset for another unless
 `SWAP_ENABLED=true`. That asks Precept's swaps API to sell the seized
 collateral for the pool's bid asset, checks the unsigned transaction the
-API returns, and submits it with the filler key. It is off by default, so
+API returns, and submits it with the filler key. A dry run builds that
+same unsigned transaction for the filler, runs the same check, and does
+not sign it. It is off by default, so
 with it unset the profit sits in the wallet as whatever assets the
 position happened to hold.
 `min_primary_collateral` is primary collateral supplied to the pool — the

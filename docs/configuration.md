@@ -340,6 +340,14 @@ slipped oracle is not signed. Native XLM is never spent below the
 greater of `SWAP_XLM_RESERVE` and `XLM_FEE_RESERVE`. Collateral worth
 less than `SWAP_MIN_VALUE_USD` at the oracle is left in the wallet.
 
+Quote amounts are each token's own base units. The service reads
+`decimals()` for a `C…` id (7 for `native` and every classic SAC) and
+echoes that on the quote. The bot refuses a quote whose decimals do not
+match the pool reserve. earnUSDC is 13 and deJAAA is 18; neither is
+treated as 7. Aquarius encodes `in_amount` and `out_min` as `u128`.
+Sushi and Soroswap encode their amounts as `i128`. The wrong width is
+refused.
+
 A missing route, a missing trustline or a transaction that does not pass
 the check is skipped and reported (`swap_skipped`). The fill is not
 failed and not retried. A swap that was claimed and then lost — the
@@ -348,12 +356,15 @@ process stopped before the outcome was recorded — is not sent again
 
 `SWAP_ENABLED=true` with `ALERT_ONLY=true` is a startup error: alert-only
 does not start the filler. `SWAP_ENABLED=true` with `DRY_RUN=true` is
-allowed. `check-config` warns that the bot will quote and log the plan
-and will not sign or submit it. `check-config` does not call the API.
+allowed. A dry run sends the filler as `sourceAccount`, so the service
+builds the unsigned transaction, and the bot runs the same check it
+would before signing. It logs that the check passed and does not sign
+or submit. A dry run with no filler account skips the swap. `check-config`
+warns about that and does not call the API.
 
 | Variable | Default | Constraint |
 |---|---|---|
-| `SWAP_ENABLED` | `false` | Only `true` or `false`. `true` requires `SWAP_API_KEY`, and refuses `ALERT_ONLY=true`. With `DRY_RUN=true` the bot quotes and logs and does not sign. |
+| `SWAP_ENABLED` | `false` | Only `true` or `false`. `true` requires `SWAP_API_KEY`, and refuses `ALERT_ONLY=true`. With `DRY_RUN=true` the bot builds and validates the unsigned transaction and does not sign. |
 | `SWAP_API_URL` | `https://api.precept.templarfi.org` | `https`, or `http` only for loopback (`localhost`, `127.0.0.1`, `[::1]`), with no userinfo, query string or fragment. The quote path is `/v1/swaps/stellar/quote`. |
 | `SWAP_API_KEY` | unset | Secret, read from the environment only, sent as the `X-API-Key` header. Required when `SWAP_ENABLED=true`. Never logged. |
 | `SWAP_MAX_SLIPPAGE_BPS` | `100` | 1 to 5000. Applied to the oracle value and to the path quote; the higher floor is what the transaction must enforce. |
