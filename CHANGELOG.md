@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ALERT_MIN_BORROW_USD` (default `0`) suppresses `position_eligible` and
+  `position_approaching` when every liability is priced and the sum of
+  oracle debt is at or under that many USD. The pool oracle's unit is
+  treated as USD. The comparison is strict and in integer oracle units.
+  A missing price or an overflow still alerts, and the liquidation
+  decision is unchanged. `0` alerts every position in the health-factor
+  band.
 - `position_approaching` when a borrower's health factor is above
   `LIQ_HF_THRESHOLD` and at or below `LIQ_WARN_HF_THRESHOLD` (default
   `1.01`). Its cooldown is separate from `position_eligible`.
@@ -25,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ledger, re-seeds when that ledger is outside the RPC window, re-values
   every tracked position, sends alerts and exits. Cooldowns are stored in
   Postgres and the pass holds an advisory lock.
+
+### Security
+
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650):
+  `RawValue` read from a `Map` skipped validation, and parsing a `Value`
+  from untrusted input could overflow the stack. The bot parses JSON from
+  the RPC, the analytics API and Telegram, so it moves off the affected
+  release.
 
 ## [0.2.0] - 2026-11-12
 

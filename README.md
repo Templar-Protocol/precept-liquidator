@@ -112,6 +112,11 @@ alert does not suppress `position_eligible` when the position later
 crosses `LIQ_HF_THRESHOLD`. A position that is already liquidatable
 raises only `position_eligible`. `LIQ_WARN_HF_THRESHOLD` must sit
 strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`.
+Setting `ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
+additionally suppresses both `position_eligible` and
+`position_approaching` when every liability is priced and total priced
+borrow is at or under that floor; unpriced liabilities and arithmetic
+overflows are not suppressed, and liquidation decisions are unchanged.
 
 `ALERT_ONLY=true` requires `DRY_RUN=true`. If `FILLER_SECRET_KEY` or
 `AUCTIONEER_SECRET_KEY` is set, the process exits `2` and does not start.
