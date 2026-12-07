@@ -552,33 +552,40 @@ fn eligible_position(
     snapshot: &PoolSnapshot,
     reserves: &BTreeMap<u32, Reserve>,
     account: &str,
-) -> EligiblePosition {
-    let (collateral, debt) = describe_holdings(snapshot, reserves, account);
-    EligiblePosition {
-        health_factor,
-        oracle_decimals: snapshot.prices.decimals(),
-        collateral,
-        debt,
-    }
+) -> (EligiblePosition, bool) {
+    let (collateral, debt, debt_incomplete) = describe_holdings(snapshot, reserves, account);
+    (
+        EligiblePosition {
+            health_factor,
+            oracle_decimals: snapshot.prices.decimals(),
+            collateral,
+            debt,
+        },
+        debt_incomplete,
+    )
 }
 
 /// Collateral and debt for an eligibility alert. The underlying amount is
 /// read from the token balance and does not need a price. The oracle value
 /// is attached only when that asset is priced: collateral rounds down, debt
 /// rounds up. A missing price omits the parenthetical and keeps the amount.
+/// The boolean is `true` when any positive liability could not be converted
+/// to an underlying amount (or the positions entry was absent), so the
+/// borrow floor fails open instead of summing a partial debt list.
 fn describe_holdings(
     snapshot: &PoolSnapshot,
     reserves: &BTreeMap<u32, Reserve>,
     account: &str,
-) -> (Vec<Holding>, Vec<Holding>) {
+) -> (Vec<Holding>, Vec<Holding>, bool) {
     let Some(positions) = snapshot.positions.get(account) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), true);
     };
-    let mut collateral = holdings_of(snapshot, reserves, &positions.collateral, true);
-    let mut debt = holdings_of(snapshot, reserves, &positions.liabilities, false);
+    let (mut collateral, _) = holdings_of(snapshot, reserves, &positions.collateral, true);
+    let (mut debt, debt_incomplete) =
+        holdings_of(snapshot, reserves, &positions.liabilities, false);
     sort_holdings(&mut collateral);
     sort_holdings(&mut debt);
-    (collateral, debt)
+    (collateral, debt, debt_incomplete)
 }
 
 fn holdings_of(
@@ -586,13 +593,15 @@ fn holdings_of(
     reserves: &BTreeMap<u32, Reserve>,
     tokens: &BTreeMap<u32, i128>,
     collateral: bool,
-) -> Vec<Holding> {
+) -> (Vec<Holding>, bool) {
     let mut holdings = Vec::new();
+    let mut incomplete = false;
     for (index, balance) in tokens {
         if *balance <= 0 {
             continue;
         }
         let Some(reserve) = reserves.get(index) else {
+            incomplete = true;
             continue;
         };
         let amount = if collateral {
@@ -601,6 +610,7 @@ fn holdings_of(
             reserve.to_asset_from_d_token(*balance)
         };
         let Ok(amount) = amount else {
+            incomplete = true;
             continue;
         };
         let oracle_value = snapshot
@@ -622,7 +632,7 @@ fn holdings_of(
             oracle_value,
         });
     }
-    holdings
+    (holdings, incomplete)
 }
 
 /// What [`alert_borrow_floor`] decided for one eligibility alert.
@@ -634,8 +644,9 @@ enum AlertBorrowFloor {
     AtOrUnder { debt: i128, threshold: i128 },
     /// A liability has no oracle price. The alert is not suppressed.
     Unpriced,
-    /// Scaling the floor or summing the debt did not fit in `i128`.
-    /// The alert is not suppressed.
+    /// Converting a liability, scaling the floor, or summing the debt did
+    /// not fit in `i128` (or a liability could not be resolved). The alert
+    /// is not suppressed.
     Overflow,
 }
 
@@ -648,19 +659,20 @@ enum AlertBorrowFloor {
 /// the sum of the debt holdings' `oracle_value`s. The pool oracle's unit
 /// is treated as USD. The comparison is strict (`debt > threshold`).
 ///
-/// An unpriced liability, or a scale or sum that overflows, fails open.
+/// An unpriced liability, a liability that failed d-token conversion
+/// (`debt_incomplete`), or a scale or sum that overflows fails open.
 /// A missing price must not hide a position that may be large, and the
-/// same is true of a sum this crate cannot name.
-fn alert_borrow_floor(position: &EligiblePosition, min_borrow_usd: i128) -> AlertBorrowFloor {
+/// same is true of a debt or sum this crate cannot name.
+fn alert_borrow_floor(
+    position: &EligiblePosition,
+    debt_incomplete: bool,
+    min_borrow_usd: i128,
+) -> AlertBorrowFloor {
     if min_borrow_usd <= 0 {
         return AlertBorrowFloor::Above;
     }
-    if position
-        .debt
-        .iter()
-        .any(|holding| holding.oracle_value.is_none())
-    {
-        return AlertBorrowFloor::Unpriced;
+    if debt_incomplete {
+        return AlertBorrowFloor::Overflow;
     }
     let mut debt = 0_i128;
     for holding in &position.debt {
@@ -690,9 +702,10 @@ fn borrow_floor_allows_alert(
     pool: &str,
     account: &str,
     position: &EligiblePosition,
+    debt_incomplete: bool,
     min_borrow_usd: i128,
 ) -> bool {
-    match alert_borrow_floor(position, min_borrow_usd) {
+    match alert_borrow_floor(position, debt_incomplete, min_borrow_usd) {
         AlertBorrowFloor::Above => true,
         AlertBorrowFloor::AtOrUnder { debt, threshold } => {
             tracing::info!(
@@ -716,7 +729,7 @@ fn borrow_floor_allows_alert(
             tracing::warn!(
                 pool,
                 account,
-                "ALERT_MIN_BORROW_USD could not be applied: scaling or summing the borrow overflowed"
+                "ALERT_MIN_BORROW_USD could not be applied: converting, scaling, or summing the borrow overflowed"
             );
             true
         }
@@ -995,20 +1008,21 @@ impl<'a> Auctioneer<'a> {
                 )
             }
             Ok(PositionAssessment::Healthy { .. } | PositionAssessment::NoLiabilities) => {
-                self.pending_alerts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&(pool.to_string(), account.to_string()));
+                self.clear_pending_alert(pool, account);
                 return;
             }
             Err(_) => return,
         };
-        let position = eligible_position(health_factor, snapshot, reserves, account);
-        if !borrow_floor_allows_alert(pool, account, &position, self.config.alert_min_borrow_usd) {
-            self.pending_alerts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(pool.to_string(), account.to_string()));
+        let (position, debt_incomplete) =
+            eligible_position(health_factor, snapshot, reserves, account);
+        if !borrow_floor_allows_alert(
+            pool,
+            account,
+            &position,
+            debt_incomplete,
+            self.config.alert_min_borrow_usd,
+        ) {
+            self.clear_pending_alert(pool, account);
             return;
         }
         let market = self.pool_names.get(pool).map(String::as_str);
@@ -1071,11 +1085,15 @@ impl<'a> Auctioneer<'a> {
                 );
             }
         } else {
-            self.pending_alerts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+            self.clear_pending_alert(pool, account);
         }
+    }
+
+    fn clear_pending_alert(&self, pool: &str, account: &str) {
+        self.pending_alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(pool.to_string(), account.to_string()));
     }
 
     /// Values `account` against `snapshot` and `reserves` at `valued_at`,
@@ -2199,6 +2217,7 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(7, vec![debt_holding("a", Some(999_999_999))]),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::AtOrUnder {
@@ -2209,6 +2228,7 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(7, vec![debt_holding("a", Some(1_000_000_000))]),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::AtOrUnder {
@@ -2225,6 +2245,7 @@ mod tests {
                         debt_holding("b", Some(500_000_001)),
                     ],
                 ),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::Above
@@ -2234,6 +2255,7 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(2, vec![debt_holding("a", Some(10_000))]),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::AtOrUnder {
@@ -2244,6 +2266,7 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(2, vec![debt_holding("a", Some(10_001))]),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::Above
@@ -2258,15 +2281,25 @@ mod tests {
                         debt_holding("unpriced", None),
                     ],
                 ),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::Unpriced
         );
         assert_eq!(
-            alert_borrow_floor(&debt_position(7, vec![debt_holding("a", Some(0))]), 0),
+            alert_borrow_floor(
+                &debt_position(7, vec![debt_holding("a", Some(0))]),
+                false,
+                0
+            ),
             AlertBorrowFloor::Above,
             "a zero floor alerts every position in the band"
         );
+    }
+
+    #[test]
+    fn the_borrow_floor_fails_open_on_overflow_or_incomplete_debt() {
+        let hundred = 100 * 10_000_000;
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(
@@ -2276,6 +2309,7 @@ mod tests {
                         debt_holding("b", Some(1)),
                     ],
                 ),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::Overflow
@@ -2283,9 +2317,19 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(40, vec![debt_holding("a", Some(1))]),
+                false,
                 hundred
             ),
             AlertBorrowFloor::Overflow
+        );
+        assert_eq!(
+            alert_borrow_floor(
+                &debt_position(7, vec![debt_holding("a", Some(1))]),
+                true,
+                hundred,
+            ),
+            AlertBorrowFloor::Overflow,
+            "an omitted unconvertible liability must fail open instead of summing partial debt"
         );
     }
 
@@ -2297,6 +2341,7 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(2, vec![debt_holding("a", Some(10_000))]),
+                false,
                 100 * 10_000_000 + 50_000, // $100.005
             ),
             AlertBorrowFloor::AtOrUnder {
@@ -2307,6 +2352,7 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(2, vec![debt_holding("a", Some(10_001))]),
+                false,
                 100 * 10_000_000 + 50_000, // $100.005
             ),
             AlertBorrowFloor::Above
@@ -2317,6 +2363,7 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(14, vec![debt_holding("a", Some(hundred_at_14))]),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::AtOrUnder {
@@ -2327,10 +2374,63 @@ mod tests {
         assert_eq!(
             alert_borrow_floor(
                 &debt_position(14, vec![debt_holding("a", Some(hundred_at_14 + 1))]),
+                false,
                 hundred,
             ),
             AlertBorrowFloor::Above
         );
+    }
+
+    /// A bad-debt position whose liability fails `to_asset_from_d_token`
+    /// conversion is omitted from `EligiblePosition::debt`, so it must fail
+    /// open instead of being suppressed by `ALERT_MIN_BORROW_USD`.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_unconvertible_bad_debt_liability_is_not_suppressed_by_the_borrow_floor(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use crate::config::NetworkName;
+        use crate::harness::RecordingChannel;
+        use std::time::Duration;
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let account = synthetic_account(10);
+
+        let log = Arc::new(RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&log)),
+            Duration::from_hours(24),
+        ));
+        let mut floor_config = config(BTreeSet::new());
+        floor_config.alert_min_borrow_usd = 100 * 10_000_000; // $100
+        let auctioneer = Auctioneer::new(&client, &store, floor_config, None).with_alerts(
+            Arc::clone(&notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+
+        // No collateral -> BadDebt without running `position_data`. Reserve 2
+        // has `d_rate > SCALAR_12`, so `i128::MAX` d-tokens overflows
+        // `to_asset_from_d_token` and is skipped by `holdings_of`, while a
+        // tiny liability in reserve 0 stays well below the $100 floor.
+        script_snapshot_with_positions(&rpc, &account, &[], &[(0, 1), (2, i128::MAX)]);
+        let decisions = auctioneer
+            .decide(POOL, &[tracked_user(&account)], tick)
+            .await
+            .expect("decide");
+        assert_eq!(decisions, vec![(account.clone(), Decision::BadDebt)]);
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = log.sent();
+        assert_eq!(
+            sent.len(),
+            1,
+            "unconvertible liability must fail open and still notify: {sent:?}"
+        );
+        assert_eq!(sent[0].kind, NotificationKind::PositionEligible);
+        assert_eq!(sent[0].account.as_deref(), Some(account.as_str()));
+        Ok(())
     }
 
     /// A positive `ALERT_MIN_BORROW_USD` suppresses both eligibility alerts

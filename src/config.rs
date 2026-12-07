@@ -197,32 +197,6 @@ fn target_health_factor(text: &str) -> Result<Decimal7, String> {
     Ok(value)
 }
 
-/// `ALERT_MIN_BORROW_USD`: a non-negative finite USD amount, at most 7
-/// decimal places.
-///
-/// The `f64` parse is a gate, not the value. It exists to refuse `inf`
-/// and `nan` — and a negative, `-0` included — before [`Decimal7`]
-/// stores the exact decimal text. A non-finite or negative floor is a
-/// startup error rather than a clamp: clamping would alert positions an
-/// operator named a floor to hold back, or treat a non-number as zero.
-fn alert_min_borrow_usd(text: &str) -> Result<Decimal7, String> {
-    if let Ok(value) = text.parse::<f64>() {
-        if !value.is_finite() {
-            return Err(format!(
-                "`{text}` is not finite: ALERT_MIN_BORROW_USD is a USD amount and is refused \
-                 rather than clamped"
-            ));
-        }
-        if value.is_sign_negative() {
-            return Err(format!(
-                "`{text}` is negative: ALERT_MIN_BORROW_USD must be at least 0 and is refused \
-                 rather than clamped"
-            ));
-        }
-    }
-    text.parse()
-}
-
 /// `HF_SAFETY_MULTIPLIER`'s parser: a `Decimal7` of at least one.
 fn health_multiplier(text: &str) -> Result<Decimal7, String> {
     let value: Decimal7 = text.parse()?;
@@ -882,12 +856,7 @@ pub struct Args {
     /// values are refused at parse rather than clamped. This floor does
     /// not change who is liquidated, which auction is created, or what is
     /// filled.
-    #[arg(
-        long,
-        env = "ALERT_MIN_BORROW_USD",
-        default_value = "0",
-        value_parser = alert_min_borrow_usd,
-    )]
+    #[arg(long, env = "ALERT_MIN_BORROW_USD", default_value = "0")]
     pub alert_min_borrow_usd: Decimal7,
 
     /// The health factor a liquidation aims to leave the borrower at.
@@ -2249,12 +2218,9 @@ supported_lot = ["*"]
             "check-config logs the floor: {rendered}"
         );
 
-        for refused in ["-1", "-0.01", "-0", "inf", "-inf", "nan", "NaN", "infinity"] {
-            let parsed = alert_min_borrow_usd(refused).expect_err(refused);
-            assert!(
-                parsed.contains("not finite") || parsed.contains("negative"),
-                "`{refused}` must be refused as negative or non-finite, got {parsed}"
-            );
+        for refused in [
+            "-1", "-0.01", "-0", "inf", "-inf", "nan", "NaN", "infinity", "+5", "1e2", "1e400",
+        ] {
             // The `=` form is what an environment value reaches the parser as.
             // A bare `-1` argv token is a flag, which clap refuses before the
             // parser, and that is still a startup error — see the fee-reserve
@@ -2263,7 +2229,7 @@ supported_lot = ["*"]
                 .expect_err(refused);
             let text = error.to_string();
             assert!(
-                text.contains("not finite") || text.contains("negative"),
+                text.contains("non-negative decimal"),
                 "startup must refuse `{refused}`, got {text}"
             );
         }
