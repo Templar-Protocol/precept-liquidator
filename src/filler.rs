@@ -448,6 +448,15 @@ pub enum FillerError {
 /// subtractions saturate on purpose — a fill ledger already passed is
 /// "within reach", and a planned ledger ahead of this tick (a watch that
 /// coalesced) is "just planned" — both being the safe reading.
+/// The only asset `amounts` names, or `None` when it names none or several.
+fn single_asset(amounts: &BTreeMap<String, i128>) -> Option<String> {
+    let mut assets = amounts.keys();
+    match (assets.next(), assets.next()) {
+        (Some(asset), None) => Some(asset.clone()),
+        _ => None,
+    }
+}
+
 fn due(
     row: &TrackedAuction,
     planned_at: Option<u32>,
@@ -1357,6 +1366,7 @@ impl<'a> Filler<'a> {
             user: row.account.clone(),
             draft: draft.clone(),
             priority,
+            bid_asset: single_asset(&row.bid),
         };
         match self.executor.execute(&plan, settlement, queue).await {
             Ok(outcome) => Ok(Some(outcome)),

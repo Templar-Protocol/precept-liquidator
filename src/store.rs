@@ -1102,6 +1102,10 @@ pub struct FillRecord {
     pub bid: BTreeMap<String, i128>,
     /// The b-tokens the filler receives, per asset, scaled the same way.
     pub lot: BTreeMap<String, i128>,
+    /// The auction's bid asset before scaling, when it bids exactly one.
+    /// A fill at the end of the ramp takes on no bid, so `bid` alone
+    /// cannot name it.
+    pub bid_asset: Option<String>,
     /// `bid`'s raw value in the pool oracle's units.
     pub bid_value: i128,
     /// `lot`'s raw value in the pool oracle's units.
@@ -1123,9 +1127,9 @@ impl Store {
         })?;
         let row = sqlx::query!(
             "INSERT INTO fills (pool, account, auction_type, fill_ledger, percent, bid, lot,
-                                 bid_value, lot_value, est_profit, dry_run)
+                                 bid_value, lot_value, est_profit, dry_run, bid_asset)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::numeric, $9::text::numeric,
-                     $10::text::numeric, $11)
+                     $10::text::numeric, $11, $12)
              RETURNING id",
             fill.pool,
             fill.account,
@@ -1138,6 +1142,7 @@ impl Store {
             fill.lot_value.to_string(),
             fill.est_profit.to_string(),
             fill.dry_run,
+            fill.bid_asset,
         )
         .fetch_one(&self.pool)
         .await?;
@@ -1261,6 +1266,8 @@ pub struct UnswappedFill {
     pub bid: BTreeMap<String, i128>,
     /// b-tokens received, per asset.
     pub lot: BTreeMap<String, i128>,
+    /// The auction's single bid asset before scaling, when recorded.
+    pub bid_asset: Option<String>,
 }
 
 /// One row [`Store::insert_swaps`] writes. A conflict on
@@ -1298,7 +1305,7 @@ impl Store {
         dry_run: bool,
     ) -> Result<Vec<UnswappedFill>, StoreError> {
         let rows = sqlx::query!(
-            r#"SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot
+            r#"SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot, f.bid_asset
                FROM fills f
                WHERE f.dry_run = $1
                  AND ($1 OR (f.tx_hash IS NOT NULL AND f.tx_status = 'succeeded'))
@@ -1323,6 +1330,7 @@ impl Store {
                     dry_run: row.dry_run,
                     bid: asset_amounts_from_json(&row.bid, "bid")?,
                     lot: asset_amounts_from_json(&row.lot, "lot")?,
+                    bid_asset: row.bid_asset,
                 })
             })
             .collect()
@@ -2620,6 +2628,7 @@ mod tests {
             percent: FillPercent::try_from(80).unwrap(),
             bid: BTreeMap::from([("CBID".to_string(), i128::MAX)]),
             lot: BTreeMap::from([("CLOT".to_string(), 12)]),
+            bid_asset: Some("CBID".to_string()),
             // Beyond bigint, which is why the column is numeric.
             bid_value: 10_i128.pow(30),
             lot_value: 10_i128.pow(30) + 7,

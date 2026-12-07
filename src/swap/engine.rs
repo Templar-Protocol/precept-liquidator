@@ -13,6 +13,7 @@
 //! hash stays `submitted` and is not sent again either.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::chain::pool::PoolReader;
 use crate::chain::rpc::RpcClient;
@@ -73,6 +74,10 @@ pub struct SwapEngine {
     min_value_usd: i128,
     dry_run: bool,
     notifier: std::sync::Arc<Notifier>,
+    /// Set once a pass has handed a swap to the queue. A swap waits on its
+    /// on-chain outcome inside the filler's tick, so one per tick keeps a
+    /// burst of fills from waiting behind sales that can always wait.
+    sent: AtomicBool,
 }
 
 impl SwapEngine {
@@ -112,6 +117,7 @@ impl SwapEngine {
             min_value_usd: config.min_value_usd,
             dry_run: config.dry_run,
             notifier,
+            sent: AtomicBool::new(false),
         })
     }
 
@@ -138,6 +144,7 @@ impl SwapEngine {
         queue: Option<&SubmissionQueue>,
         execute: bool,
     ) -> Result<(), StoreError> {
+        self.sent.store(false, Ordering::Relaxed);
         if !self.dry_run {
             self.close_unresolved(store).await?;
         }
@@ -171,31 +178,29 @@ impl SwapEngine {
     }
 
     async fn close_unresolved(&self, store: &Store) -> Result<(), StoreError> {
+        // Every row is finished here, so it is reported once and never
+        // sent again. One with a hash may have landed: the hash stays on
+        // the row for the operator to check.
         for row in store.submitted_swaps().await? {
-            if row.swap_tx_hash.is_none() {
-                let detail =
-                    "the swap was claimed and its outcome was never recorded; not retrying";
-                store
-                    .finish_swap(&row.fill_key, &row.asset_in, FAILED, None, detail)
-                    .await?;
-                self.notify(
-                    &row.pool,
-                    &row.asset_in,
-                    NotificationKind::SwapFailed,
-                    Severity::High,
-                    detail.to_string(),
-                );
-            } else if let Some(hash) = row.swap_tx_hash.as_deref() {
-                self.notify(
-                    &row.pool,
-                    &row.asset_in,
-                    NotificationKind::SwapFailed,
-                    Severity::High,
-                    format!(
-                        "a swap transaction {hash} has no terminal outcome; it is not sent again"
-                    ),
-                );
-            }
+            let hash = row.swap_tx_hash.as_deref();
+            let detail = match hash {
+                None => "the swap was claimed and its outcome was never recorded; not retrying"
+                    .to_string(),
+                Some(hash) => format!(
+                    "the swap transaction {hash} has no recorded outcome; check it on chain, \
+                     it is not sent again"
+                ),
+            };
+            store
+                .finish_swap(&row.fill_key, &row.asset_in, FAILED, hash, &detail)
+                .await?;
+            self.notify(
+                &row.pool,
+                &row.asset_in,
+                NotificationKind::SwapFailed,
+                Severity::High,
+                detail,
+            );
         }
         Ok(())
     }
@@ -284,6 +289,10 @@ impl SwapEngine {
         queue: Option<&SubmissionQueue>,
         execute: bool,
     ) -> Result<(), StoreError> {
+        // The rest stay pending for a later tick, untouched.
+        if self.sent.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let Some(reserve) = reserves
             .values()
             .find(|reserve| reserve.asset == row.asset_in)
@@ -550,7 +559,7 @@ impl SwapEngine {
                 .await;
         };
         if let Err(error) = check::verify_swap(
-            &built.xdr,
+            &built.operation_xdr,
             &ExpectedSwap {
                 network_passphrase: &self.network_passphrase,
                 quoted_passphrase: &built.network_passphrase,
@@ -718,7 +727,7 @@ impl SwapEngine {
                 .await;
         };
         let operation = match check::verify_swap(
-            &built.xdr,
+            &built.operation_xdr,
             &ExpectedSwap {
                 network_passphrase: &self.network_passphrase,
                 quoted_passphrase: &built.network_passphrase,
@@ -742,6 +751,7 @@ impl SwapEngine {
             );
             return Ok(());
         };
+        self.sent.store(true, Ordering::Relaxed);
         let Some(queue) = queue else {
             store
                 .release_swap(&row.fill_key, &row.asset_in, "no submission queue")
@@ -970,7 +980,9 @@ fn fill_key(fill: &UnswappedFill) -> Option<String> {
 /// One pending row per lot asset that is not itself the bid. A fill with
 /// nothing to sell gets the sentinel, so discovery does not repeat it.
 fn rows_for_fill(fill_key: &str, fill: &UnswappedFill) -> Vec<NewSwap> {
-    let Some(asset_out) = single_bid(&fill.bid) else {
+    // `bid` is the scaled bid, which a fill at the end of the ramp leaves
+    // empty; `bid_asset` is the auction's own, recorded at fill time.
+    let Some(asset_out) = fill.bid_asset.clone().or_else(|| single_bid(&fill.bid)) else {
         return vec![NewSwap {
             fill_key: fill_key.to_string(),
             pool: fill.pool.clone(),
@@ -1095,6 +1107,7 @@ mod tests {
             percent: FillPercent::try_from(100).unwrap(),
             bid: BTreeMap::from([("CBID".to_string(), 100)]),
             lot: BTreeMap::from([("CLOT".to_string(), 50)]),
+            bid_asset: Some("CBID".to_string()),
             bid_value: 100,
             lot_value: 110,
             est_profit: 10,
@@ -1115,6 +1128,7 @@ mod tests {
             dry_run: false,
             bid,
             lot,
+            bid_asset: None,
         };
         let rows = rows_for_fill("ab", &fill);
         assert_eq!(rows.len(), 1);
@@ -1137,6 +1151,7 @@ mod tests {
             dry_run: false,
             bid,
             lot,
+            bid_asset: None,
         };
         let rows = rows_for_fill("ab", &fill);
         assert_eq!(rows[0].status, "skipped");
@@ -1157,6 +1172,7 @@ mod tests {
             dry_run: true,
             bid,
             lot,
+            bid_asset: None,
         };
         assert_eq!(fill_key(&fill).as_deref(), Some("dry-run:7"));
         let rows = rows_for_fill("dry-run:7", &fill);
@@ -1166,6 +1182,75 @@ mod tests {
         assert_eq!(rows[0].b_tokens, 5);
         assert!(rows[0].dry_run);
         assert_eq!(rows[0].status, "pending");
+    }
+
+    /// A fill at the end of the ramp (`free-fill`, the default) takes on no
+    /// bid, so `bid` is empty. The auction's recorded bid asset is still
+    /// what the collateral is sold for.
+    #[test]
+    fn a_free_fill_sells_for_the_auctions_bid_asset() {
+        let mut lot = BTreeMap::new();
+        lot.insert("XLM".to_string(), 5);
+        let fill = UnswappedFill {
+            id: 3,
+            tx_hash: Some("cd".to_string()),
+            pool: "POOL".to_string(),
+            dry_run: false,
+            bid: BTreeMap::new(),
+            lot,
+            bid_asset: Some("USDC".to_string()),
+        };
+        let rows = rows_for_fill("cd", &fill);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].asset_in, "XLM");
+        assert_eq!(rows[0].asset_out, "USDC");
+        assert_eq!(rows[0].status, "pending");
+    }
+
+    /// A swap interrupted with its hash known is finished once, hash kept,
+    /// rather than left `submitted` and reported on every pass.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_interrupted_swap_with_a_hash_is_finished_once(db: sqlx::PgPool) {
+        let store = Store::from_pool(db);
+        store
+            .insert_swaps(&[NewSwap {
+                fill_key: "def".to_string(),
+                pool: "POOL".to_string(),
+                asset_in: "CLOT".to_string(),
+                asset_out: "CBID".to_string(),
+                b_tokens: 12,
+                dry_run: false,
+                status: "submitted".to_string(),
+                detail: None,
+            }])
+            .await
+            .expect("insert");
+        let hash = "ef".repeat(32);
+        store
+            .finish_swap("def", "CLOT", "submitted", Some(&hash), "unknown")
+            .await
+            .expect("hash");
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let engine = test_engine(server.uri(), false);
+        let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
+        engine
+            .pass(&store, &rpc, &[], sample_tick(), None, true)
+            .await
+            .expect("pass");
+        assert!(store.submitted_swaps().await.expect("submitted").is_empty());
+        let (status, kept) = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT status, swap_tx_hash FROM swaps WHERE fill_key = 'def'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .expect("row");
+        assert_eq!(status, "failed");
+        assert_eq!(kept.as_deref(), Some(hash.as_str()));
     }
 
     /// A claim that survived a restart with no transaction hash is failed
@@ -1255,7 +1340,7 @@ mod tests {
             path: "CLOT -> CBID".to_string(),
             slippage_bps: 100,
             transaction: Some(crate::swap::api::BuiltTransaction {
-                xdr: "AAAA".to_string(),
+                operation_xdr: "AAAA".to_string(),
                 network_passphrase: "Standalone Network ; February 2017".to_string(),
             }),
             needs_trustline: false,
@@ -1425,6 +1510,7 @@ mod tests {
             dry_run: false,
             bid: BTreeMap::new(),
             lot: BTreeMap::new(),
+            bid_asset: None,
         };
         assert!(fill_key(&fill).is_none());
     }

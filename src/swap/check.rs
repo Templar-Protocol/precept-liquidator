@@ -1,23 +1,23 @@
-//! Checks a swaps-API transaction before the filler key signs it.
+//! Checks a swaps-API operation before the filler key signs it.
 //!
-//! The service returns an unsigned envelope whose source, swapper and
-//! recipient are the account it was asked to build for. This bot does not
-//! sign that envelope: its sequence would race the filler's queue. It
-//! checks the envelope, then submits the one operation through that queue,
-//! which keeps the exact authorisation tree the operation already carries.
+//! The service returns the swap as one `InvokeHostFunction` operation
+//! (`operationXdr`) whose swapper and recipient are the account it was
+//! asked to build for. The filler's queue builds the transaction around
+//! it, so its source is always the filler and its sequence cannot race
+//! the queue, and the queue keeps the exact authorisation tree the
+//! operation already carries.
 //!
 //! The check is closed against the four mainnet DEX contracts Precept's
 //! swaps API encodes for (`aquarius`, `sushi`, and `soroswap`'s router and
 //! aggregator). Anything it cannot account for is a reason not to sign:
-//! a fee-bump wrapper, a second operation, a source that is not the filler,
-//! an unknown router or entry point, an empty or mismatched authorisation
-//! tree, an account other than the filler, or arguments that do not match
-//! the quoted assets, input amount, recipient and minimum out.
+//! an operation naming its own source, an unknown router or entry point,
+//! an empty or mismatched authorisation tree, an account other than the
+//! filler, or arguments that do not match the quoted assets, input
+//! amount, recipient and minimum out.
 
 use stellar_xdr::{
-    AccountId, ContractId, Hash, HostFunction, InvokeContractArgs, MuxedAccount, Operation,
-    OperationBody, PublicKey, ScAddress, ScMapEntry, ScVal, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, TransactionEnvelope, Uint256,
+    ContractId, Hash, HostFunction, InvokeContractArgs, Operation, OperationBody, ScAddress,
+    ScMapEntry, ScVal, SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
 };
 
 use crate::chain::xdr::encode::from_base64;
@@ -34,24 +34,19 @@ pub const SOROSWAP_ROUTER: &str = "CAG5LRYQ5JVEUI5TEID72EYOVX44TTUJT5BQR2J6J77FH
 /// Soroswap mainnet aggregator (`swap_exact_tokens_for_tokens`, split path).
 pub const SOROSWAP_AGGREGATOR: &str = "CAYP3UWLJM7ZPTUKL6R6BFGTRWLZ46LRKOXTERI2K6BIJAWGYY62TXTO";
 
-/// Why the envelope is not signed.
+/// Why the operation is not signed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyError {
-    /// The base64 was not a transaction envelope.
-    #[error("the swap transaction could not be decoded")]
+    /// The base64 was not an operation.
+    #[error("the swap operation could not be decoded")]
     Decode,
-    /// Not a plain v1 transaction. A fee bump is someone else's wrapper.
-    #[error("the swap transaction is not a plain v1 envelope")]
-    Envelope,
     /// Built for a different network than this bot is on.
     #[error("the swap transaction was built for a different network")]
     Network,
-    /// The source account is not the filler, or it is muxed.
-    #[error("the swap transaction's source account is not the filler")]
+    /// The operation names its own source account. The queue makes the
+    /// filler the source; an operation's own source would act for another.
+    #[error("the swap operation names its own source account")]
     Source,
-    /// More or fewer than one operation, or the operation has its own source.
-    #[error("the swap transaction is not one operation from the filler")]
-    Operation,
     /// The call is not `InvokeHostFunction` calling a contract.
     #[error("the swap transaction does not invoke a contract")]
     Call,
@@ -73,7 +68,7 @@ pub enum VerifyError {
     Contents,
 }
 
-/// What the quote said the envelope must contain, and who may sign it.
+/// What the quote said the operation must contain, and who may sign it.
 pub struct ExpectedSwap<'a> {
     /// The bot's network passphrase.
     pub network_passphrase: &'a str,
@@ -95,7 +90,7 @@ pub struct ExpectedSwap<'a> {
     pub dest_min: i128,
 }
 
-/// The operation to submit, after the envelope passed the check.
+/// The operation to submit, after it passed the check.
 ///
 /// The returned operation always carries a single verified
 /// `SorobanCredentials::SourceAccount` authorization entry, so
@@ -104,8 +99,11 @@ pub struct ExpectedSwap<'a> {
 ///
 /// # Errors
 ///
-/// [`VerifyError`] for every envelope this bot will not sign.
-pub fn verify_swap(xdr: &str, expected: &ExpectedSwap<'_>) -> Result<Operation, VerifyError> {
+/// [`VerifyError`] for every operation this bot will not sign.
+pub fn verify_swap(
+    operation_xdr: &str,
+    expected: &ExpectedSwap<'_>,
+) -> Result<Operation, VerifyError> {
     if expected.quoted_passphrase != expected.network_passphrase {
         return Err(VerifyError::Network);
     }
@@ -116,24 +114,9 @@ pub fn verify_swap(xdr: &str, expected: &ExpectedSwap<'_>) -> Result<Operation, 
     {
         return Err(VerifyError::Contents);
     }
-    let envelope: TransactionEnvelope = from_base64(xdr).map_err(|_| VerifyError::Decode)?;
-    let TransactionEnvelope::Tx(envelope) = envelope else {
-        return Err(VerifyError::Envelope);
-    };
-    if account_address(&envelope.tx.source_account)? != expected.filler {
+    let operation: Operation = from_base64(operation_xdr).map_err(|_| VerifyError::Decode)?;
+    if operation.source_account.is_some() {
         return Err(VerifyError::Source);
-    }
-    let mut operations = envelope.tx.operations.into_vec();
-    let Some(operation) = operations.pop() else {
-        return Err(VerifyError::Operation);
-    };
-    if !operations.is_empty() {
-        return Err(VerifyError::Operation);
-    }
-    if let Some(source) = &operation.source_account {
-        if account_address(source)? != expected.filler {
-            return Err(VerifyError::Source);
-        }
     }
     let OperationBody::InvokeHostFunction(call) = &operation.body else {
         return Err(VerifyError::Call);
@@ -587,15 +570,6 @@ fn check_address_account(address: &ScAddress, filler: &str) -> Result<(), Verify
     }
 }
 
-fn account_address(account: &MuxedAccount) -> Result<String, VerifyError> {
-    match account {
-        MuxedAccount::Ed25519(Uint256(bytes)) => {
-            Ok(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(*bytes))).to_string())
-        }
-        MuxedAccount::MuxedEd25519(_) => Err(VerifyError::Source),
-    }
-}
-
 fn contract_address(address: &ScAddress) -> Option<String> {
     match address {
         ScAddress::Contract(ContractId(Hash(bytes))) => {
@@ -666,9 +640,8 @@ fn map_field<'a>(entries: &'a [ScMapEntry], name: &str) -> Option<&'a ScVal> {
 mod tests {
     use super::*;
     use stellar_xdr::{
-        BytesM, InvokeHostFunctionOp, Memo, Preconditions, ScBytes, ScMap, ScSymbol, ScVec,
-        SequenceNumber, SorobanAuthorizationEntry, StringM, Transaction, TransactionExt,
-        TransactionV1Envelope, UInt128Parts, UInt256Parts, VecM,
+        BytesM, InvokeHostFunctionOp, ScBytes, ScMap, ScSymbol, ScVec, SorobanAuthorizationEntry,
+        StringM, UInt128Parts, UInt256Parts, VecM,
     };
 
     use crate::chain::signer::Signer;
@@ -778,21 +751,9 @@ mod tests {
         }
     }
 
-    fn envelope(source: &Signer, operation: Operation) -> String {
-        let tx = Transaction {
-            source_account: source.muxed(),
-            fee: 100,
-            seq_num: SequenceNumber(1),
-            cond: Preconditions::None,
-            memo: Memo::None,
-            operations: VecM::try_from(vec![operation]).unwrap(),
-            ext: TransactionExt::V0,
-        };
-        to_base64(&TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx,
-            signatures: VecM::default(),
-        }))
-        .unwrap()
+    #[allow(clippy::needless_pass_by_value)]
+    fn encoded(operation: Operation) -> String {
+        to_base64(&operation).unwrap()
     }
 
     fn expected<'a>(
@@ -878,7 +839,7 @@ mod tests {
                 5_000_000,
             )],
         );
-        let xdr = envelope(&filler, op);
+        let xdr = encoded(op);
         let checked = verify_swap(
             &xdr,
             &expected(
@@ -917,18 +878,15 @@ mod tests {
                 i128_val(4_000_000),
             ],
         );
-        let xdr = envelope(
-            &filler,
-            op_with_auth(
-                aquarius,
-                vec![transfer_auth(
-                    &asset_in,
-                    filler.address(),
-                    AQUARIUS_ROUTER,
-                    5_000_000,
-                )],
-            ),
-        );
+        let xdr = encoded(op_with_auth(
+            aquarius,
+            vec![transfer_auth(
+                &asset_in,
+                filler.address(),
+                AQUARIUS_ROUTER,
+                5_000_000,
+            )],
+        ));
         assert_eq!(
             verify_swap(
                 &xdr,
@@ -971,7 +929,7 @@ mod tests {
             "swap_exact_input_single_hints",
             vec![params, hints],
         );
-        let xdr = envelope(&filler, op_with_auth(sushi, vec![]));
+        let xdr = encoded(op_with_auth(sushi, vec![]));
         assert_eq!(
             verify_swap(
                 &xdr,
@@ -1001,18 +959,15 @@ mod tests {
                 ScVal::U64(1_800_000_000),
             ],
         );
-        let xdr = envelope(
-            &filler,
-            op_with_auth(
-                soroswap,
-                vec![transfer_auth(
-                    &asset_in,
-                    filler.address(),
-                    &contract(77),
-                    5_000_000,
-                )],
-            ),
-        );
+        let xdr = encoded(op_with_auth(
+            soroswap,
+            vec![transfer_auth(
+                &asset_in,
+                filler.address(),
+                &contract(77),
+                5_000_000,
+            )],
+        ));
         assert_eq!(
             verify_swap(
                 &xdr,
@@ -1082,7 +1037,7 @@ mod tests {
             )])
             .unwrap(),
         };
-        let xdr = envelope(&filler, op_with_auth(invoke, vec![pool_swap]));
+        let xdr = encoded(op_with_auth(invoke, vec![pool_swap]));
         let checked = verify_swap(
             &xdr,
             &expected("sushi", filler.address(), &asset_in, &asset_out, PASSPHRASE),
@@ -1097,16 +1052,13 @@ mod tests {
         let asset_in = contract(1);
         let asset_out = contract(3);
 
-        let router_xdr = envelope(
-            &filler,
-            soroswap_router_op(
-                filler.address(),
-                &asset_in,
-                &asset_out,
-                5_000_000,
-                4_000_000,
-            ),
-        );
+        let router_xdr = encoded(soroswap_router_op(
+            filler.address(),
+            &asset_in,
+            &asset_out,
+            5_000_000,
+            4_000_000,
+        ));
         verify_swap(
             &router_xdr,
             &expected(
@@ -1204,7 +1156,7 @@ mod tests {
             )])
             .unwrap(),
         };
-        let agg_xdr = envelope(&filler, op_with_auth(invoke, vec![leg_a, leg_b]));
+        let agg_xdr = encoded(op_with_auth(invoke, vec![leg_a, leg_b]));
         verify_swap(
             &agg_xdr,
             &expected(
@@ -1239,18 +1191,15 @@ mod tests {
                 ScVal::U64(1_800_000_000),
             ],
         );
-        let evil_xdr = envelope(
-            &filler,
-            op_with_auth(
-                evil,
-                vec![transfer_auth(
-                    &asset_in,
-                    filler.address(),
-                    &contract(99),
-                    5_000_000,
-                )],
-            ),
-        );
+        let evil_xdr = encoded(op_with_auth(
+            evil,
+            vec![transfer_auth(
+                &asset_in,
+                filler.address(),
+                &contract(99),
+                5_000_000,
+            )],
+        ));
         assert_eq!(
             verify_swap(
                 &evil_xdr,
@@ -1267,16 +1216,13 @@ mod tests {
         );
 
         // Valid Soroswap envelope claimed to be from Aquarius.
-        let soroswap_xdr = envelope(
-            &filler,
-            soroswap_router_op(
-                filler.address(),
-                &asset_in,
-                &asset_out,
-                5_000_000,
-                4_000_000,
-            ),
-        );
+        let soroswap_xdr = encoded(soroswap_router_op(
+            filler.address(),
+            &asset_in,
+            &asset_out,
+            5_000_000,
+            4_000_000,
+        ));
         assert_eq!(
             verify_swap(
                 &soroswap_xdr,
@@ -1300,16 +1246,13 @@ mod tests {
         let asset_out = contract(2);
 
         // Swapped amount_in and amount_out_min fails semantic position check.
-        let swapped = envelope(
-            &filler,
-            soroswap_router_op(
-                filler.address(),
-                &asset_in,
-                &asset_out,
-                4_000_000,
-                5_000_000,
-            ),
-        );
+        let swapped = encoded(soroswap_router_op(
+            filler.address(),
+            &asset_in,
+            &asset_out,
+            4_000_000,
+            5_000_000,
+        ));
         assert_eq!(
             verify_swap(
                 &swapped,
@@ -1338,7 +1281,7 @@ mod tests {
         }
         assert_eq!(
             verify_swap(
-                &envelope(&filler, op),
+                &encoded(op),
                 &expected(
                     "soroswap",
                     filler.address(),
@@ -1366,16 +1309,13 @@ mod tests {
                 ScVal::U64(1_800_000_000),
             ],
         );
-        let extra_auth = envelope(
-            &filler,
-            op_with_auth(
-                invoke,
-                vec![
-                    transfer_auth(&asset_in, filler.address(), &contract(77), 5_000_000),
-                    transfer_auth(&asset_out, filler.address(), &contract(88), 1_000_000),
-                ],
-            ),
-        );
+        let extra_auth = encoded(op_with_auth(
+            invoke,
+            vec![
+                transfer_auth(&asset_in, filler.address(), &contract(77), 5_000_000),
+                transfer_auth(&asset_out, filler.address(), &contract(88), 1_000_000),
+            ],
+        ));
         assert_eq!(
             verify_swap(
                 &extra_auth,
@@ -1390,6 +1330,35 @@ mod tests {
             .unwrap_err(),
             VerifyError::Auth
         );
+    }
+
+    /// The queue makes the filler the transaction's source. An operation
+    /// that names its own source would act for that account instead.
+    #[test]
+    fn an_operation_with_its_own_source_is_refused() {
+        let filler = signer();
+        let asset_in = contract(1);
+        let asset_out = contract(2);
+        let mut op = soroswap_router_op(
+            filler.address(),
+            &asset_in,
+            &asset_out,
+            5_000_000,
+            4_000_000,
+        );
+        op.source_account = Some(filler.muxed());
+        let error = verify_swap(
+            &encoded(op),
+            &expected(
+                "soroswap",
+                filler.address(),
+                &asset_in,
+                &asset_out,
+                PASSPHRASE,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(error, VerifyError::Source);
     }
 
     #[test]
@@ -1412,18 +1381,15 @@ mod tests {
                 ScVal::U64(1_800_000_000),
             ],
         );
-        let xdr = envelope(
-            &filler,
-            op_with_auth(
-                invoke,
-                vec![transfer_auth(
-                    &asset_in,
-                    filler.address(),
-                    &contract(77),
-                    5_000_000,
-                )],
-            ),
-        );
+        let xdr = encoded(op_with_auth(
+            invoke,
+            vec![transfer_auth(
+                &asset_in,
+                filler.address(),
+                &contract(77),
+                5_000_000,
+            )],
+        ));
         let error = verify_swap(
             &xdr,
             &expected(
@@ -1439,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn a_minimum_below_the_floor_is_refused_before_the_envelope_matters() {
+    fn a_minimum_below_the_floor_is_refused_before_the_operation_matters() {
         let filler = signer();
         let asset_in = contract(1);
         let asset_out = contract(2);
@@ -1531,7 +1497,7 @@ mod tests {
         };
         assert_eq!(
             verify_swap(
-                &envelope(&filler, op_with_auth(invoke, vec![bad_dir])),
+                &encoded(op_with_auth(invoke, vec![bad_dir])),
                 &expected("sushi", filler.address(), &asset_in, &asset_out, PASSPHRASE),
             )
             .unwrap_err(),
@@ -1590,7 +1556,7 @@ mod tests {
         };
         assert_eq!(
             verify_swap(
-                &envelope(&filler, op_with_auth(agg, vec![over_leg])),
+                &encoded(op_with_auth(agg, vec![over_leg])),
                 &expected(
                     "soroswap",
                     filler.address(),

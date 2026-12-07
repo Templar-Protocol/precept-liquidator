@@ -74,6 +74,10 @@ pub struct FillPlan {
     /// The fee tier: high when the estimated profit reaches
     /// `HIGH_FEE_PROFIT_THRESHOLD`.
     pub priority: Priority,
+    /// The auction's bid asset before scaling, when it bids exactly one.
+    /// Recorded on the fill: at the end of the ramp `draft.to_fill.bid` is
+    /// empty and cannot name it.
+    pub bid_asset: Option<String>,
 }
 
 /// One fill this executor recorded, whether or not it was sent: the row it
@@ -608,6 +612,7 @@ impl<'a> Executor<'a> {
             percent: draft.percent,
             bid: draft.to_fill.bid.clone(),
             lot: draft.to_fill.lot.clone(),
+            bid_asset: plan.bid_asset.clone(),
             bid_value: draft.bid_value,
             lot_value: draft.lot_value,
             est_profit: draft.est_profit,
@@ -1179,6 +1184,7 @@ mod tests {
             user: harness::USER_ONE.to_string(),
             draft: draft(),
             priority,
+            bid_asset: None,
         }
     }
 

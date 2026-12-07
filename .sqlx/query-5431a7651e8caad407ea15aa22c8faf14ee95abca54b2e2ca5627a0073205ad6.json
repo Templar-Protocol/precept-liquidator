@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot\n               FROM fills f\n               WHERE f.dry_run = $1\n                 AND ($1 OR (f.tx_hash IS NOT NULL AND f.tx_status = 'succeeded'))\n                 AND NOT EXISTS (\n                     SELECT 1 FROM swaps s\n                     WHERE s.fill_key = CASE\n                         WHEN f.dry_run THEN 'dry-run:' || f.id::text\n                         ELSE f.tx_hash\n                     END\n                 )\n               ORDER BY f.id",
+  "query": "SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot, f.bid_asset\n               FROM fills f\n               WHERE f.dry_run = $1\n                 AND ($1 OR (f.tx_hash IS NOT NULL AND f.tx_status = 'succeeded'))\n                 AND NOT EXISTS (\n                     SELECT 1 FROM swaps s\n                     WHERE s.fill_key = CASE\n                         WHEN f.dry_run THEN 'dry-run:' || f.id::text\n                         ELSE f.tx_hash\n                     END\n                 )\n               ORDER BY f.id",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,17 @@
             "name": "lot"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "bid_asset",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "fills",
+            "name": "bid_asset"
+          }
+        }
       }
     ],
     "parameters": {
@@ -81,8 +92,9 @@
       false,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "ddba8659b40de4f365e94bccb7a9d1532a3369149255c30c8038480d17d954f2"
+  "hash": "5431a7651e8caad407ea15aa22c8faf14ee95abca54b2e2ca5627a0073205ad6"
 }

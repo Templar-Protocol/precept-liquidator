@@ -8,6 +8,11 @@ ALTER TABLE fills
         tx_status IN ('succeeded', 'failed', 'expired', 'unknown')
     );
 
+-- The auction's bid asset before scaling, when it bids exactly one. A
+-- fill at the end of the ramp (`free-fill`, the default) takes on no bid,
+-- so `bid` is empty and cannot name what to sell the collateral for.
+ALTER TABLE fills ADD COLUMN bid_asset text;
+
 -- One row per seized collateral asset of one fill. The key is the fill
 -- transaction when one was submitted, or `dry-run:<fills.id>` when the
 -- fill was only recorded. `dry_run` isolates simulated swaps from armed

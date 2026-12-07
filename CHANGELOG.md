@@ -20,10 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `SWAP_ENABLED` (default false) sells seized collateral for the pool's
   bid asset after the unwind, through Precept's swaps API
-  (`POST /v1/swaps/stellar/quote`). The returned transaction is checked
-  and submitted with the filler key. Aquarius amounts are checked as
-  `u128`; Sushi and Soroswap stay `i128`. A missing route is skipped and
-  reported; the fill is not retried. A dry run builds the unsigned
+  (`POST /v1/swaps/stellar/quote`). The returned operation is checked
+  and submitted with the filler key, at most one per filler tick. The
+  target is the auction's bid asset recorded at fill time, so a
+  `free-fill` fill, which takes on no bid, is still sold. Aquarius
+  amounts are checked as `u128`; Sushi and Soroswap stay `i128`. A
+  missing route is skipped and reported; the fill is not retried. A dry run builds the unsigned
   transaction for the filler, validates it, and does not sign. Quote
   amounts stay in each token's own base units (earnUSDC 13, deJAAA 18).
 - `ALERT_MIN_BORROW_USD` (default `0`) suppresses `position_eligible` and

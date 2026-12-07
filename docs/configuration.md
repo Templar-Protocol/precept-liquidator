@@ -325,14 +325,20 @@ asks Precept's swaps API (`POST /v1/swaps/stellar/quote` on
 `SWAP_API_URL`) to sell that collateral for the pool's bid asset. Failed,
 expired, unknown-outcome and historical fills without a recorded
 `succeeded` status are not discovered for live swapping, and dry-run
-fills are isolated from live execution. The service returns an unsigned
-transaction. The bot verifies the network, source account, pinned
-mainnet router and entry point (`aquarius`, `sushi`, or `soroswap`
-router/aggregator), argument positions (assets, route, filler recipient,
-input amount and minimum out), and exact `SourceAccount` authorization
-tree before submitting the operation on the filler's existing queue. It
-does not sign the envelope the service returned: that envelope's
-sequence number would race the queue.
+fills are isolated from live execution. The collateral is sold for the
+auction's bid asset as recorded when the fill was made, so a fill at the
+end of the ramp (`free-fill`, the default), which takes on no bid, still
+has one. The service returns the swap as one operation (`operationXdr`).
+The bot verifies the network, pinned mainnet router and entry point
+(`aquarius`, `sushi`, or `soroswap` router/aggregator), argument
+positions (assets, route, filler recipient, input amount and minimum
+out), and exact `SourceAccount` authorization tree, and refuses an
+operation that names its own source. It then submits that operation on
+the filler's existing queue, which builds the transaction with the filler
+as its source; the envelope the service also returns is never read, since
+its sequence number would race the queue. At most one swap is submitted
+per filler tick, because each waits for its on-chain outcome inside the
+tick and fills must not wait behind it.
 
 The minimum out is the stricter of the pool oracle and the path quote,
 each reduced by `SWAP_MAX_SLIPPAGE_BPS`. A path quote worse than the
@@ -351,8 +357,9 @@ refused.
 A missing route, a missing trustline or a transaction that does not pass
 the check is skipped and reported (`swap_skipped`). The fill is not
 failed and not retried. A swap that was claimed and then lost — the
-process stopped before the outcome was recorded — is not sent again
-(`swap_failed`).
+process stopped before the outcome was recorded — is not sent again: it
+is marked failed once, with its transaction hash when one was named, and
+reported once (`swap_failed`).
 
 `SWAP_ENABLED=true` with `ALERT_ONLY=true` is a startup error: alert-only
 does not start the filler. `SWAP_ENABLED=true` with `DRY_RUN=true` is

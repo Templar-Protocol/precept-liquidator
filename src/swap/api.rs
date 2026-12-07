@@ -55,13 +55,16 @@ pub struct SwapQuote {
     pub needs_trustline: bool,
 }
 
-/// The unsigned transaction the service simulated.
+/// The swap the service built and simulated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltTransaction {
-    /// Base64 `TransactionEnvelope`.
-    pub xdr: String,
-    /// The passphrase the envelope was built for. Checked against the
-    /// bot's own network before anything is signed.
+    /// `operationXdr`: the swap as a base64 `Operation` with its
+    /// authorisation entries and no source account. The spec gives it for
+    /// a caller that builds its own transaction, which the filler's queue
+    /// does, so the envelope around it is never read.
+    pub operation_xdr: String,
+    /// The passphrase the service built for. Checked against the bot's
+    /// own network before anything is signed.
     pub network_passphrase: String,
 }
 
@@ -250,6 +253,7 @@ struct RawQuote {
     slippage_bps: u32,
     best: Option<RawBest>,
     transaction: Option<RawTransaction>,
+    operation_xdr: Option<String>,
     #[serde(default)]
     actions: Vec<RawAction>,
 }
@@ -277,7 +281,6 @@ struct RawBest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTransaction {
-    xdr: String,
     network_passphrase: String,
 }
 
@@ -297,10 +300,18 @@ impl RawQuote {
             return Err(QuoteError::Shape("the quote named no route".to_string()));
         };
         let path = best.path.join(" -> ");
-        let transaction = self.transaction.map(|tx| BuiltTransaction {
-            xdr: tx.xdr,
-            network_passphrase: tx.network_passphrase,
-        });
+        let transaction = match (self.transaction, self.operation_xdr) {
+            (Some(tx), Some(operation_xdr)) => Some(BuiltTransaction {
+                operation_xdr,
+                network_passphrase: tx.network_passphrase,
+            }),
+            (Some(_), None) => {
+                return Err(QuoteError::Shape(
+                    "the quote built a transaction without its operationXdr".to_string(),
+                ));
+            }
+            (None, _) => None,
+        };
         Ok(SwapQuote {
             asset_in_contract: self.asset_in.contract_id,
             asset_in_decimals: self.asset_in.decimals,
@@ -339,13 +350,15 @@ mod tests {
             },
             "alternatives": [],
             "transaction": {
+                "chain": "stellar",
+                "description": "swap",
                 "xdr": "AAAA",
-                "networkPassphrase": "Standalone Network ; February 2017",
-                "operationXdr": "AAAA",
-                "fee": "100000",
-                "simulatedAmountOut": "9900000",
-                "expiresAt": 1
+                "networkPassphrase": "Standalone Network ; February 2017"
             },
+            "operationXdr": "AAAA",
+            "fee": "100000",
+            "simulatedAmountOut": "9900000",
+            "expiresAt": "2026-12-07T00:10:00Z",
             "actions": []
         })
     }
