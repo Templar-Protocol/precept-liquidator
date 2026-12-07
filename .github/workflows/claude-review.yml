@@ -244,7 +244,7 @@ jobs:
       # repository's default branch"). So no PR that edits this file gets
       # reviewed, the `claude-review` label included, and a change to this
       # workflow only takes effect once it has been merged to main.
-      - uses: anthropics/claude-code-action@61a9c274fa7110a66dfafc1bbbced03833eb25fe # v1.0.269
+      - uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df # v1.0.294
         if: steps.wrapper.outputs.ok == 'true'
         # Long-running work blocks the main session instead of being moved to
         # the background. A backgrounded subagent reports by waking its parent
