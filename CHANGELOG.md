@@ -18,11 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `SWAP_ENABLED` (default false) sells seized collateral for the pool's
-  bid asset after the unwind, through Precept's swaps API
-  (`POST /v1/swaps/stellar/quote`). The returned transaction is checked
-  and submitted with the filler key. A missing route is skipped and
-  reported; the fill is not retried. Dry-run quotes and logs only.
 - `position_approaching` when a borrower's health factor is above
   `LIQ_HF_THRESHOLD` and at or below `LIQ_WARN_HF_THRESHOLD` (default
   `1.01`). Its cooldown is separate from `position_eligible`.
