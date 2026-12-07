@@ -1,16 +1,29 @@
+-- Record each live fill transaction's outcome so swap discovery selects only
+-- confirmed fills (`tx_status = 'succeeded'`). Pre-existing rows stay NULL
+-- and fail closed rather than selling existing wallet inventory for a fill
+-- whose outcome was never recorded.
+ALTER TABLE fills
+    ADD COLUMN tx_status text
+    CONSTRAINT fills_tx_status CHECK (
+        tx_status IN ('succeeded', 'failed', 'expired', 'unknown')
+    );
+
 -- One row per seized collateral asset of one fill. The key is the fill
 -- transaction when one was submitted, or `dry-run:<fills.id>` when the
--- fill was only recorded. A restart reads this table and does not quote
--- or submit a row that is no longer `pending`, so a crash cannot swap
--- the same fill twice. `b_tokens` is the auction lot, not the underlying
--- the wallet holds; the swap pass converts it at the reserve's `b_rate`
--- when it decides how much to sell.
+-- fill was only recorded. `dry_run` isolates simulated swaps from armed
+-- ones so switching `DRY_RUN` never submits a dry-run fill or marks a
+-- live swap `logged`. A restart reads this table and does not quote or
+-- submit a row that is no longer `pending`, so a crash cannot swap the
+-- same fill twice. `b_tokens` is the auction lot, not the underlying the
+-- wallet holds; the swap pass converts it at the reserve's `b_rate` when
+-- it decides how much to sell.
 CREATE TABLE swaps (
     fill_key    text        NOT NULL,
     pool        text        NOT NULL,
     asset_in    text        NOT NULL,
     asset_out   text        NOT NULL,
     b_tokens    numeric     NOT NULL,
+    dry_run     boolean     NOT NULL,
     status      text        NOT NULL,
     attempts    integer     NOT NULL DEFAULT 0,
     waits       integer     NOT NULL DEFAULT 0,
@@ -24,4 +37,4 @@ CREATE TABLE swaps (
     )
 );
 
-CREATE INDEX swaps_pending ON swaps (created_at) WHERE status = 'pending';
+CREATE INDEX swaps_pending ON swaps (dry_run, created_at) WHERE status = 'pending';

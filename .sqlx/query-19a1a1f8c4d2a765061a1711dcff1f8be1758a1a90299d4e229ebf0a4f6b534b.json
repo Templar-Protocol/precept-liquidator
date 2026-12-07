@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT fill_key, pool, asset_in, asset_out,\n                      b_tokens::text AS \"b_tokens!\", status, attempts, waits,\n                      swap_tx_hash, detail\n               FROM swaps\n               WHERE status = 'submitted'\n               ORDER BY created_at, fill_key, asset_in",
+  "query": "SELECT fill_key, pool, asset_in, asset_out,\n                      b_tokens::text AS \"b_tokens!\", dry_run, status, attempts, waits,\n                      swap_tx_hash, detail\n               FROM swaps\n               WHERE status = 'submitted' AND dry_run = false\n               ORDER BY created_at, fill_key, asset_in",
   "describe": {
     "columns": [
       {
@@ -55,6 +55,17 @@
       },
       {
         "ordinal": 5,
+        "name": "dry_run",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "dry_run"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -65,7 +76,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "attempts",
         "type_info": "Int4",
         "origin": {
@@ -76,7 +87,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "waits",
         "type_info": "Int4",
         "origin": {
@@ -87,7 +98,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "swap_tx_hash",
         "type_info": "Text",
         "origin": {
@@ -98,7 +109,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "detail",
         "type_info": "Text",
         "origin": {
@@ -121,9 +132,10 @@
       false,
       false,
       false,
+      false,
       true,
       true
     ]
   },
-  "hash": "d6b565011246b1ef9caf922b972b22de77e7978fbc8e99ca9316cd0c1a1b5ace"
+  "hash": "19a1a1f8c4d2a765061a1711dcff1f8be1758a1a90299d4e229ebf0a4f6b534b"
 }

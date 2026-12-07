@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SWAP_ENABLED` (default false) sells seized collateral for the pool's
+  bid asset after the unwind, through Precept's swaps API
+  (`POST /v1/swaps/stellar/quote`). The returned transaction is checked
+  and submitted with the filler key. A missing route is skipped and
+  reported; the fill is not retried. Dry-run quotes and logs only.
 - `ALERT_MIN_BORROW_USD` (default `0`) suppresses `position_eligible` and
   `position_approaching` when every liability is priced and the sum of
   oracle debt is at or under that many USD. The pool oracle's unit is

@@ -707,7 +707,11 @@ impl<'a> Executor<'a> {
                     status = outcome.status(),
                     "fill submitted"
                 );
-                match self.store.attach_fill_tx(fill_id, &hash).await {
+                match self
+                    .store
+                    .attach_fill_tx(fill_id, &hash, outcome.status())
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => tracing::warn!(
                         fill_id,

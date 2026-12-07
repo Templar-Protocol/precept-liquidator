@@ -33,7 +33,7 @@ pub struct SwapQuote {
     pub amount_out: i128,
     /// `best.amountOutMin`, the floor the service put on the route.
     pub amount_out_min: i128,
-    /// Which venue won: `aqua`, `sushi` or `soroswap`.
+    /// Which venue won: `aquarius`, `sushi` or `soroswap`.
     pub source: String,
     /// The route, for the dry-run log: contract ids from the asset sold
     /// to the asset bought, joined. Never a secret.
@@ -117,6 +117,9 @@ impl std::fmt::Debug for SwapClient {
 impl SwapClient {
     /// A client for `base_url`. The key is sent as `X-API-Key`.
     ///
+    /// Redirects are disabled so `X-API-Key` is never forwarded to another
+    /// host or downgraded to cleartext HTTP.
+    ///
     /// # Errors
     ///
     /// When the HTTP client cannot be built, which is a local
@@ -125,6 +128,7 @@ impl SwapClient {
         let http = reqwest::Client::builder()
             .timeout(QUOTE_TIMEOUT)
             .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("precept-liquidator/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| QuoteError::Transport(error.without_url().to_string()))?;
@@ -166,9 +170,10 @@ impl SwapClient {
         }
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let key = HeaderValue::from_str(self.api_key.expose()).map_err(|_| {
+        let mut key = HeaderValue::from_str(self.api_key.expose()).map_err(|_| {
             QuoteError::Shape("the API key is not a valid header value".to_string())
         })?;
+        key.set_sensitive(true);
         headers.insert("X-API-Key", key);
         let url = format!("{}/v1/swaps/stellar/quote", self.base_url);
         let response = self

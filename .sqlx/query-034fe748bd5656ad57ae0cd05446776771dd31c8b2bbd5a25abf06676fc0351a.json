@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT fill_key, pool, asset_in, asset_out,\n                      b_tokens::text AS \"b_tokens!\", status, attempts, waits,\n                      swap_tx_hash, detail\n               FROM swaps\n               WHERE status = 'pending'\n               ORDER BY created_at, fill_key, asset_in",
+  "query": "SELECT fill_key, pool, asset_in, asset_out,\n                      b_tokens::text AS \"b_tokens!\", dry_run, status, attempts, waits,\n                      swap_tx_hash, detail\n               FROM swaps\n               WHERE status = 'pending' AND dry_run = $1\n               ORDER BY created_at, fill_key, asset_in",
   "describe": {
     "columns": [
       {
@@ -55,6 +55,17 @@
       },
       {
         "ordinal": 5,
+        "name": "dry_run",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "dry_run"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -65,7 +76,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "attempts",
         "type_info": "Int4",
         "origin": {
@@ -76,7 +87,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "waits",
         "type_info": "Int4",
         "origin": {
@@ -87,7 +98,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "swap_tx_hash",
         "type_info": "Text",
         "origin": {
@@ -98,7 +109,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "detail",
         "type_info": "Text",
         "origin": {
@@ -110,7 +121,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Bool"
+      ]
     },
     "nullable": [
       false,
@@ -121,9 +134,10 @@
       false,
       false,
       false,
+      false,
       true,
       true
     ]
   },
-  "hash": "ca574739bd3008e3fddeb36a392da578955236a514e10c4a1eaad26e870c1499"
+  "hash": "034fe748bd5656ad57ae0cd05446776771dd31c8b2bbd5a25abf06676fc0351a"
 }

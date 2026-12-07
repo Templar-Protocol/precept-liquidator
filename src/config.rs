@@ -1468,24 +1468,45 @@ fn swap_key_is_header_safe(key: &str) -> bool {
     !bytes.is_empty() && bytes.iter().all(|byte| (33..=126).contains(byte))
 }
 
-/// `SWAP_API_URL` is http or https and carries no userinfo. A key in the
-/// URL would land in logs and in the process environment's command line
-/// when a shell expands it; the key is a header.
+/// `SWAP_API_URL` is `https` (or `http` on loopback only, for local tests)
+/// and carries no userinfo. A key in the URL would land in logs and in the
+/// process environment's command line when a shell expands it; the key is a
+/// header, and cleartext `http` to a remote host would send both
+/// `SWAP_API_KEY` and the unsigned transaction over the wire unencrypted.
 fn check_swap_url(url: &str) -> Result<(), LiquidatorError> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    let Some(rest) = rest else {
-        return Err(LiquidatorError::Config(
-            "SWAP_API_URL must be an http or https URL".to_string(),
-        ));
-    };
-    if rest.is_empty() || rest.contains('@') {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| LiquidatorError::Config("SWAP_API_URL must be a valid URL".to_string()))?;
+    let authority_has_at = url.split_once("://").is_some_and(|(_, rest)| {
+        rest.split('/')
+            .next()
+            .is_some_and(|auth| auth.contains('@'))
+    });
+    if !parsed.username().is_empty() || parsed.password().is_some() || authority_has_at {
         return Err(LiquidatorError::Config(
             "SWAP_API_URL must not carry credentials".to_string(),
         ));
     }
-    Ok(())
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(LiquidatorError::Config(
+            "SWAP_API_URL must not carry a query string or fragment".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(LiquidatorError::Config(
+            "SWAP_API_URL must name a host".to_string(),
+        ));
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if matches!(host, "localhost" | "127.0.0.1" | "[::1]") => Ok(()),
+        "http" => Err(LiquidatorError::Config(
+            "SWAP_API_URL must use https unless the host is localhost, 127.0.0.1 or [::1]"
+                .to_string(),
+        )),
+        _ => Err(LiquidatorError::Config(
+            "SWAP_API_URL must be an https URL (or http on loopback)".to_string(),
+        )),
+    }
 }
 
 /// The swap warning a dry run logs. Enabling the swap in a dry run quotes
@@ -3355,6 +3376,22 @@ supported_lot = ["*"]
             .expect_err("credentials in the URL are refused");
         assert!(error.to_string().contains("credentials"), "{error}");
         assert!(!error.to_string().contains("secret-value"), "{error}");
+    }
+
+    #[test]
+    fn swap_url_requires_https_except_for_loopback() {
+        assert!(check_swap_url("https://api.precept.templarfi.org").is_ok());
+        assert!(check_swap_url("http://127.0.0.1:8080").is_ok());
+        assert!(check_swap_url("http://localhost:8080").is_ok());
+        assert!(check_swap_url("http://[::1]:8080").is_ok());
+
+        let remote_http = check_swap_url("http://api.precept.templarfi.org")
+            .expect_err("cleartext remote http must be refused");
+        assert!(remote_http.to_string().contains("https"), "{remote_http}");
+
+        assert!(check_swap_url("https://@api.precept.templarfi.org").is_err());
+        assert!(check_swap_url("https://api.precept.templarfi.org?key=x").is_err());
+        assert!(check_swap_url("ftp://api.precept.templarfi.org").is_err());
     }
 
     /// A setting's spelling, `[A-Z][A-Z0-9_]*`. The reference tabulates

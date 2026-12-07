@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO swaps\n                     (fill_key, pool, asset_in, asset_out, b_tokens, dry_run, status, detail)\n                 VALUES ($1, $2, $3, $4, $5::text::numeric, $6, $7, $8)\n                 ON CONFLICT (fill_key, asset_in) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dd8f2ba6a62a2cef77e5ed304ca5b1b907b17fba8a3be947423fc221f79fab78"
+}

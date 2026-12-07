@@ -621,7 +621,7 @@ impl<'a> Filler<'a> {
         // row and does not retry the fill. Absent when swaps are disabled.
         if let Some(engine) = &self.swap {
             engine
-                .pass(self.store, self.rpc, self.pools, queue, execute)
+                .pass(self.store, self.rpc, self.pools, tick, queue, execute)
                 .await?;
         }
         // Once per tick, after the unwind passes: a gauge, not an

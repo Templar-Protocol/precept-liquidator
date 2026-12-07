@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot\n               FROM fills f\n               WHERE (f.dry_run OR f.tx_hash IS NOT NULL)\n                 AND NOT EXISTS (\n                     SELECT 1 FROM swaps s\n                     WHERE s.fill_key = CASE\n                         WHEN f.dry_run THEN 'dry-run:' || f.id::text\n                         ELSE f.tx_hash\n                     END\n                 )\n               ORDER BY f.id",
+  "query": "SELECT f.id, f.tx_hash, f.pool, f.dry_run, f.bid, f.lot\n               FROM fills f\n               WHERE f.dry_run = $1\n                 AND ($1 OR (f.tx_hash IS NOT NULL AND f.tx_status = 'succeeded'))\n                 AND NOT EXISTS (\n                     SELECT 1 FROM swaps s\n                     WHERE s.fill_key = CASE\n                         WHEN f.dry_run THEN 'dry-run:' || f.id::text\n                         ELSE f.tx_hash\n                     END\n                 )\n               ORDER BY f.id",
   "describe": {
     "columns": [
       {
@@ -71,7 +71,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Bool"
+      ]
     },
     "nullable": [
       false,
@@ -82,5 +84,5 @@
       false
     ]
   },
-  "hash": "3c4dcc449e4f78047928e8f44619378edf1288191640dcf422192412c76249c5"
+  "hash": "ddba8659b40de4f365e94bccb7a9d1532a3369149255c30c8038480d17d954f2"
 }

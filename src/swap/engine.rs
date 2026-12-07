@@ -13,12 +13,12 @@
 //! hash stays `submitted` and is not sent again either.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chain::pool::PoolReader;
 use crate::chain::rpc::RpcClient;
 use crate::chain::tx::{Priority, TxOutcome};
 use crate::config::{PoolConfig, SwapConfig};
+use crate::ledger::LedgerTick;
 use crate::math::fill::to_oracle_units;
 use crate::math::Reserve;
 use crate::notifier::{Notification, NotificationKind, Notifier, Severity};
@@ -114,8 +114,9 @@ impl SwapEngine {
         })
     }
 
-    /// One tick: close unresolved claims, record swaps for new fills, then
-    /// quote and maybe submit every pending row.
+    /// One tick: close unresolved live claims, record swaps for new fills
+    /// matching this engine's mode, then quote and maybe submit every pending
+    /// row of this mode.
     ///
     /// `execute` is the filler's startup gate. Before it opens, an armed
     /// bot leaves rows pending and sends nothing. A dry run quotes and
@@ -131,12 +132,15 @@ impl SwapEngine {
         store: &Store,
         rpc: &RpcClient,
         pools: &[PoolConfig],
+        tick: LedgerTick,
         queue: Option<&SubmissionQueue>,
         execute: bool,
     ) -> Result<(), StoreError> {
-        self.close_unresolved(store).await?;
+        if !self.dry_run {
+            self.close_unresolved(store).await?;
+        }
         self.discover(store).await?;
-        let pending = store.pending_swaps().await?;
+        let pending = store.pending_swaps(self.dry_run).await?;
         if pending.is_empty() {
             return Ok(());
         }
@@ -149,7 +153,7 @@ impl SwapEngine {
                 continue;
             }
             match self
-                .pass_pool(store, rpc, pool, &rows, queue, execute)
+                .pass_pool(store, rpc, pool, tick, &rows, queue, execute)
                 .await
             {
                 Ok(()) => {}
@@ -195,7 +199,10 @@ impl SwapEngine {
     }
 
     async fn discover(&self, store: &Store) -> Result<(), StoreError> {
-        for fill in store.fills_awaiting_swap().await? {
+        for fill in store.fills_awaiting_swap(self.dry_run).await? {
+            if fill.dry_run != self.dry_run {
+                continue;
+            }
             let Some(fill_key) = fill_key(&fill) else {
                 continue;
             };
@@ -212,38 +219,39 @@ impl SwapEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn pass_pool(
         &self,
         store: &Store,
         rpc: &RpcClient,
         pool: &PoolConfig,
+        tick: LedgerTick,
         rows: &[&SwapRow],
         queue: Option<&SubmissionQueue>,
         execute: bool,
     ) -> Result<(), ChainOrStore> {
         let reader = PoolReader::new(rpc, &pool.address);
         let snapshot = reader.snapshot(&[]).await?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs());
-        let accrued = snapshot.accrued_reserves(now)?;
+        let accrued = snapshot.accrued_reserves(tick.close_time)?;
         let mut balances = BTreeMap::new();
-        if let Some(filler) = &self.filler {
-            for row in rows {
-                if balances.contains_key(&row.asset_in) {
-                    continue;
-                }
-                match reader.balance(&row.asset_in, filler).await {
-                    Ok((_, balance)) => {
-                        balances.insert(row.asset_in.clone(), balance);
+        if !self.dry_run {
+            if let Some(filler) = &self.filler {
+                for row in rows {
+                    if balances.contains_key(&row.asset_in) {
+                        continue;
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            pool = pool.address,
-                            asset = row.asset_in,
-                            %error,
-                            "swap pass could not read a wallet balance"
-                        );
+                    match reader.balance(&row.asset_in, filler).await {
+                        Ok((_, balance)) => {
+                            balances.insert(row.asset_in.clone(), balance);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                pool = pool.address,
+                                asset = row.asset_in,
+                                %error,
+                                "swap pass could not read a wallet balance"
+                            );
+                        }
                     }
                 }
             }
@@ -347,7 +355,7 @@ impl SwapEngine {
                 .await;
         };
         let keep = self.native_floor(&row.asset_in);
-        let balance = if self.filler.is_some() {
+        let balance = if !self.dry_run && self.filler.is_some() {
             let Some(balance) = balances.get(&row.asset_in).copied() else {
                 return self
                     .wait(store, row, "the wallet balance could not be read")
@@ -367,6 +375,29 @@ impl SwapEngine {
                 )
                 .await;
         }
+        if amount < seized {
+            let spendable_value = match bound::oracle_value(amount, price, reserve.scalar) {
+                Ok(value) => value,
+                Err(error) => {
+                    return self
+                        .skip(
+                            store,
+                            row,
+                            &format!("the spendable collateral has no oracle value: {error}"),
+                        )
+                        .await;
+                }
+            };
+            if bound::below_dust(spendable_value, dust) {
+                return self
+                    .wait(
+                        store,
+                        row,
+                        "the spendable collateral is still under SWAP_MIN_VALUE_USD",
+                    )
+                    .await;
+            }
+        }
         if !self.dry_run && !execute {
             tracing::debug!(
                 pool = row.pool,
@@ -382,7 +413,7 @@ impl SwapEngine {
             .client
             .quote(
                 &self.asset_param(&row.asset_in),
-                &row.asset_out,
+                &self.asset_param(&row.asset_out),
                 amount,
                 self.slippage_bps,
                 source,
@@ -396,38 +427,39 @@ impl SwapEngine {
             Ok(quote) => quote,
             Err(reason) => return self.skip(store, row, &reason).await,
         };
-        let bound = match bound::dest_min(
+        let initial_bound = match self.compute_bound(
             amount,
             price,
             reserve.scalar,
             out_price,
             out_reserve.scalar,
             quote.amount_out,
-            self.slippage_bps,
         ) {
             Ok(bound) => bound,
-            Err(BoundError::QuoteBelowOracle) => {
-                return self
-                    .skip(
-                        store,
-                        row,
-                        "the path quote is worse than the oracle by more than the slippage",
-                    )
-                    .await;
-            }
-            Err(BoundError::Math(error)) => {
-                return self
-                    .skip(
-                        store,
-                        row,
-                        &format!("the minimum out could not be computed: {error}"),
-                    )
-                    .await;
-            }
-        };
-        let quote = match self.tighten(row, amount, quote, &bound).await {
-            Ok(quote) => quote,
             Err(reason) => return self.skip(store, row, &reason).await,
+        };
+        let (quote, tightened) = match self
+            .tighten(row, amount, source, quote, &initial_bound)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(TightenError::Quote(error)) => return self.quote_failed(store, row, &error).await,
+            Err(TightenError::Skip(reason)) => return self.skip(store, row, &reason).await,
+        };
+        let bound = if tightened {
+            match self.compute_bound(
+                amount,
+                price,
+                reserve.scalar,
+                out_price,
+                out_reserve.scalar,
+                quote.amount_out,
+            ) {
+                Ok(bound) => bound,
+                Err(reason) => return self.skip(store, row, &reason).await,
+            }
+        } else {
+            initial_bound
         };
         if quote.amount_out_min < bound.required {
             return self
@@ -471,6 +503,34 @@ impl SwapEngine {
             .await
     }
 
+    fn compute_bound(
+        &self,
+        amount: i128,
+        price_in: i128,
+        scalar_in: i128,
+        price_out: i128,
+        scalar_out: i128,
+        path_out: i128,
+    ) -> Result<DestMin, String> {
+        match bound::dest_min(
+            amount,
+            price_in,
+            scalar_in,
+            price_out,
+            scalar_out,
+            path_out,
+            self.slippage_bps,
+        ) {
+            Ok(bound) => Ok(bound),
+            Err(BoundError::QuoteBelowOracle) => {
+                Err("the path quote is worse than the oracle by more than the slippage".to_string())
+            }
+            Err(BoundError::Math(error)) => {
+                Err(format!("the minimum out could not be computed: {error}"))
+            }
+        }
+    }
+
     fn align_quote(
         &self,
         row: &SwapRow,
@@ -488,6 +548,9 @@ impl SwapEngine {
         if quote.amount_in != amount {
             return Err("the quote priced a different amount than the wallet can sell".to_string());
         }
+        if quote.amount_out < quote.amount_out_min {
+            return Err("the quote minimum out exceeds its quoted output".to_string());
+        }
         if quote.slippage_bps > self.slippage_bps {
             return Err("the quote applied more slippage than SWAP_MAX_SLIPPAGE_BPS".to_string());
         }
@@ -495,36 +558,44 @@ impl SwapEngine {
     }
 
     /// Re-quotes once, tighter, when the service's minimum is under the
-    /// floor this bot will sign. The floor itself does not change.
+    /// floor this bot will sign. The floor itself does not change. Returns
+    /// whether a tighter re-quote was issued.
     async fn tighten(
         &self,
         row: &SwapRow,
         amount: i128,
+        source: Option<&str>,
         quote: SwapQuote,
         bound: &DestMin,
-    ) -> Result<SwapQuote, String> {
+    ) -> Result<(SwapQuote, bool), TightenError> {
         if quote.amount_out_min >= bound.required {
-            return Ok(quote);
+            return Ok((quote, false));
         }
         let Some(tighter) = bound::slippage_to_hold(quote.amount_out, bound.required) else {
-            return Err("no slippage the API accepts keeps the oracle floor".to_string());
+            return Err(TightenError::Skip(
+                "no slippage the API accepts keeps the oracle floor".to_string(),
+            ));
         };
         if tighter >= self.slippage_bps {
-            return Err("the quoted minimum out is below the oracle floor".to_string());
+            return Err(TightenError::Skip(
+                "the quoted minimum out is below the oracle floor".to_string(),
+            ));
         }
-        let source = self.filler.as_deref().filter(|_| !self.dry_run);
         let quote = self
             .client
             .quote(
                 &self.asset_param(&row.asset_in),
-                &row.asset_out,
+                &self.asset_param(&row.asset_out),
                 amount,
                 tighter,
                 source,
             )
             .await
-            .map_err(|error| format!("the tighter quote failed: {error}"))?;
-        self.align_quote(row, amount, quote)
+            .map_err(TightenError::Quote)?;
+        let quote = self
+            .align_quote(row, amount, quote)
+            .map_err(TightenError::Skip)?;
+        Ok((quote, true))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -553,6 +624,7 @@ impl SwapEngine {
             &ExpectedSwap {
                 network_passphrase: &self.network_passphrase,
                 quoted_passphrase: &built.network_passphrase,
+                source: &quote.source,
                 filler,
                 asset_in: &row.asset_in,
                 asset_out: &row.asset_out,
@@ -627,11 +699,13 @@ impl SwapEngine {
             Ok(other) => {
                 let hash = other.hash().to_hex();
                 let detail = format!("the swap transaction {hash} {}", other.status());
-                self.after_attempt(store, row, attempts, &detail).await?;
+                self.after_attempt(store, row, attempts, Some(&hash), &detail)
+                    .await?;
             }
             Err(QueueError::Chain(error)) => {
                 let detail = format!("the swap was not sent: {error}");
-                self.after_attempt(store, row, attempts, &detail).await?;
+                self.after_attempt(store, row, attempts, None, &detail)
+                    .await?;
             }
             Err(error) => {
                 store
@@ -647,11 +721,12 @@ impl SwapEngine {
         store: &Store,
         row: &SwapRow,
         attempts: i32,
+        tx_hash: Option<&str>,
         detail: &str,
     ) -> Result<(), StoreError> {
         if attempts >= MAX_ATTEMPTS {
             store
-                .finish_swap(&row.fill_key, &row.asset_in, FAILED, None, detail)
+                .finish_swap(&row.fill_key, &row.asset_in, FAILED, tx_hash, detail)
                 .await?;
             self.notify(
                 &row.pool,
@@ -778,6 +853,11 @@ impl SwapEngine {
     }
 }
 
+enum TightenError {
+    Quote(QuoteError),
+    Skip(String),
+}
+
 /// The key a fill's swaps are stored under. An armed fill with no hash has
 /// none: claiming it would not survive a restart that sees the same fill
 /// again under a different key.
@@ -799,6 +879,7 @@ fn rows_for_fill(fill_key: &str, fill: &UnswappedFill) -> Vec<NewSwap> {
             asset_in: NOTHING.to_string(),
             asset_out: NOTHING.to_string(),
             b_tokens: 0,
+            dry_run: fill.dry_run,
             status: SKIPPED.to_string(),
             detail: Some("the fill does not have exactly one bid asset".to_string()),
         }];
@@ -813,6 +894,7 @@ fn rows_for_fill(fill_key: &str, fill: &UnswappedFill) -> Vec<NewSwap> {
             asset_in: asset.clone(),
             asset_out: asset_out.clone(),
             b_tokens: *amount,
+            dry_run: fill.dry_run,
             status: PENDING.to_string(),
             detail: None,
         })
@@ -824,6 +906,7 @@ fn rows_for_fill(fill_key: &str, fill: &UnswappedFill) -> Vec<NewSwap> {
             asset_in: NOTHING.to_string(),
             asset_out,
             b_tokens: 0,
+            dry_run: fill.dry_run,
             status: SKIPPED.to_string(),
             detail: Some("the lot is the bid asset".to_string()),
         });
@@ -873,9 +956,53 @@ mod tests {
 
     use super::*;
     use crate::chain::rpc::RpcClient;
+    use crate::chain::xdr::{AuctionType, FillPercent};
     use crate::config::Secret;
     use crate::notifier::{LogChannel, Notifier};
-    use crate::store::Store;
+    use crate::store::{FillRecord, Store};
+
+    fn sample_tick() -> LedgerTick {
+        LedgerTick {
+            sequence: 100,
+            close_time: 1_700_000_000,
+        }
+    }
+
+    fn test_engine(api_url: String, dry_run: bool) -> SwapEngine {
+        SwapEngine::try_new(
+            &SwapConfig {
+                enabled: true,
+                api_url,
+                api_key: Some(Secret::new("test-key")),
+                max_slippage_bps: 100,
+                xlm_reserve: 0,
+                min_value_usd: 0,
+                dry_run,
+            },
+            None,
+            "Standalone Network ; February 2017".to_string(),
+            "CNATIVE".to_string(),
+            0,
+            Arc::new(Notifier::new(Box::new(LogChannel), Duration::from_hours(1))),
+        )
+        .expect("engine")
+    }
+
+    fn sample_fill(dry_run: bool) -> FillRecord {
+        FillRecord {
+            pool: "POOL".to_string(),
+            account: "GUSER".to_string(),
+            auction_type: AuctionType::UserLiquidation,
+            fill_ledger: 100,
+            percent: FillPercent::try_from(100).unwrap(),
+            bid: BTreeMap::from([("CBID".to_string(), 100)]),
+            lot: BTreeMap::from([("CLOT".to_string(), 50)]),
+            bid_value: 100,
+            lot_value: 110,
+            est_profit: 10,
+            dry_run,
+        }
+    }
 
     #[test]
     fn a_fill_of_the_bid_asset_alone_records_nothing_to_sell() {
@@ -895,6 +1022,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].asset_in, "-");
         assert_eq!(rows[0].status, "skipped");
+        assert!(!rows[0].dry_run);
     }
 
     #[test]
@@ -938,6 +1066,7 @@ mod tests {
         assert_eq!(rows[0].asset_in, "XLM");
         assert_eq!(rows[0].asset_out, "USDC");
         assert_eq!(rows[0].b_tokens, 5);
+        assert!(rows[0].dry_run);
         assert_eq!(rows[0].status, "pending");
     }
 
@@ -953,6 +1082,7 @@ mod tests {
                 asset_in: "CLOT".to_string(),
                 asset_out: "CBID".to_string(),
                 b_tokens: 12,
+                dry_run: false,
                 status: "submitted".to_string(),
                 detail: None,
             }])
@@ -964,30 +1094,14 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let engine = SwapEngine::try_new(
-            &SwapConfig {
-                enabled: true,
-                api_url: server.uri(),
-                api_key: Some(Secret::new("test-key")),
-                max_slippage_bps: 100,
-                xlm_reserve: 0,
-                min_value_usd: 0,
-                dry_run: false,
-            },
-            None,
-            "Standalone Network ; February 2017".to_string(),
-            "CNATIVE".to_string(),
-            0,
-            Arc::new(Notifier::new(Box::new(LogChannel), Duration::from_hours(1))),
-        )
-        .expect("engine");
+        let engine = test_engine(server.uri(), false);
         let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
         engine
-            .pass(&store, &rpc, &[], None, true)
+            .pass(&store, &rpc, &[], sample_tick(), None, true)
             .await
             .expect("pass");
         engine
-            .pass(&store, &rpc, &[], None, true)
+            .pass(&store, &rpc, &[], sample_tick(), None, true)
             .await
             .expect("again");
         let status = sqlx::query_scalar!("SELECT status FROM swaps WHERE fill_key = 'abc'")
@@ -995,7 +1109,151 @@ mod tests {
             .await
             .expect("status");
         assert_eq!(status, "failed");
-        assert!(store.pending_swaps().await.expect("pending").is_empty());
+        assert!(store
+            .pending_swaps(false)
+            .await
+            .expect("pending")
+            .is_empty());
+    }
+
+    /// An armed engine never discovers historical dry-run fills and never
+    /// picks up pending dry-run swap rows.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_armed_engine_ignores_dry_run_fills_and_failed_live_fills(db: sqlx::PgPool) {
+        let store = Store::from_pool(db);
+        let dry_id = store.record_fill(&sample_fill(true)).await.expect("dry");
+        let failed_id = store
+            .record_fill(&sample_fill(false))
+            .await
+            .expect("failed");
+        store
+            .attach_fill_tx(failed_id, &"aa".repeat(32), "failed")
+            .await
+            .expect("attach failed");
+        let expired_id = store
+            .record_fill(&sample_fill(false))
+            .await
+            .expect("expired");
+        store
+            .attach_fill_tx(expired_id, &"bb".repeat(32), "expired")
+            .await
+            .expect("attach expired");
+        store
+            .insert_swaps(&[NewSwap {
+                fill_key: format!("dry-run:{dry_id}"),
+                pool: "POOL".to_string(),
+                asset_in: "CLOT".to_string(),
+                asset_out: "CBID".to_string(),
+                b_tokens: 50,
+                dry_run: true,
+                status: "pending".to_string(),
+                detail: None,
+            }])
+            .await
+            .expect("insert dry pending");
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let engine = test_engine(server.uri(), false);
+        let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
+        engine
+            .pass(&store, &rpc, &[], sample_tick(), None, true)
+            .await
+            .expect("armed pass");
+
+        assert!(store
+            .pending_swaps(false)
+            .await
+            .expect("no live swaps")
+            .is_empty());
+        assert_eq!(
+            store
+                .pending_swaps(true)
+                .await
+                .expect("dry untouched")
+                .len(),
+            1
+        );
+    }
+
+    /// A dry-run engine never discovers live fills, never marks live pending
+    /// swaps `logged`, and never closes live `submitted` swaps.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_dry_run_engine_leaves_live_swaps_untouched(db: sqlx::PgPool) {
+        let store = Store::from_pool(db);
+        let live_id = store.record_fill(&sample_fill(false)).await.expect("live");
+        let live_hash = "cc".repeat(32);
+        store
+            .attach_fill_tx(live_id, &live_hash, "succeeded")
+            .await
+            .expect("attach");
+        store
+            .insert_swaps(&[
+                NewSwap {
+                    fill_key: "live-pending".to_string(),
+                    pool: "POOL".to_string(),
+                    asset_in: "CLOT".to_string(),
+                    asset_out: "CBID".to_string(),
+                    b_tokens: 50,
+                    dry_run: false,
+                    status: "pending".to_string(),
+                    detail: None,
+                },
+                NewSwap {
+                    fill_key: "live-submitted".to_string(),
+                    pool: "POOL".to_string(),
+                    asset_in: "CLOT".to_string(),
+                    asset_out: "CBID".to_string(),
+                    b_tokens: 50,
+                    dry_run: false,
+                    status: "submitted".to_string(),
+                    detail: None,
+                },
+            ])
+            .await
+            .expect("insert live");
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let engine = test_engine(server.uri(), true);
+        let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
+        engine
+            .pass(&store, &rpc, &[], sample_tick(), None, false)
+            .await
+            .expect("dry pass");
+
+        assert_eq!(
+            store
+                .fills_awaiting_swap(false)
+                .await
+                .expect("live fill still awaiting")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .pending_swaps(false)
+                .await
+                .expect("live pending untouched")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .submitted_swaps()
+                .await
+                .expect("live submitted untouched")
+                .len(),
+            1
+        );
     }
 
     #[test]
