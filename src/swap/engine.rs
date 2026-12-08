@@ -81,6 +81,10 @@ pub struct SwapEngine {
     /// filler's tick, so one per tick keeps a burst of fills from waiting
     /// behind sales that can always wait.
     quoted: AtomicBool,
+    /// Set once a pass has sent a swap, or may have. The filler then
+    /// re-reads its wallet before the next plan, as after a fill or an
+    /// unwind: the sale moved two of its balances.
+    sent: AtomicBool,
 }
 
 impl SwapEngine {
@@ -121,6 +125,7 @@ impl SwapEngine {
             dry_run: config.dry_run,
             notifier,
             quoted: AtomicBool::new(false),
+            sent: AtomicBool::new(false),
         })
     }
 
@@ -146,8 +151,9 @@ impl SwapEngine {
         tick: LedgerTick,
         queue: Option<&SubmissionQueue>,
         execute: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.quoted.store(false, Ordering::Relaxed);
+        self.sent.store(false, Ordering::Relaxed);
         // Behind the startup gate: during that delay an earlier process may
         // still be waiting on a claim of its own.
         if !self.dry_run && execute {
@@ -156,7 +162,7 @@ impl SwapEngine {
         self.discover(store).await?;
         let pending = store.pending_swaps(self.dry_run).await?;
         if pending.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         for pool in pools {
             let rows: Vec<&SwapRow> = pending
@@ -179,7 +185,7 @@ impl SwapEngine {
                 ),
             }
         }
-        Ok(())
+        Ok(self.sent.load(Ordering::Relaxed))
     }
 
     async fn close_unresolved(&self, store: &Store) -> Result<(), StoreError> {
@@ -764,6 +770,9 @@ impl SwapEngine {
                 retries: SWAP_RETRIES,
             })
             .await;
+        if may_have_sent(&outcome) {
+            self.sent.store(true, Ordering::Relaxed);
+        }
         match &outcome {
             Ok(TxOutcome::Succeeded { .. }) => {
                 let hash = outcome_hash(outcome.as_ref().ok());
@@ -993,6 +1002,17 @@ fn fill_key(fill: &UnswappedFill) -> Option<String> {
 
 /// One pending row per lot asset that is not itself the bid. A fill with
 /// nothing to sell gets the sentinel, so discovery does not repeat it.
+/// `true` when a swap may have moved the wallet: it landed, failed (the fee
+/// was charged), may still land, or its reply was lost after a send.
+/// `Expired` and every other queue error provably sent nothing.
+fn may_have_sent(outcome: &Result<TxOutcome, QueueError>) -> bool {
+    matches!(
+        outcome,
+        Ok(TxOutcome::Succeeded { .. } | TxOutcome::Failed { .. } | TxOutcome::Unknown { .. })
+            | Err(QueueError::Closed)
+    )
+}
+
 fn rows_for_fill(fill_key: &str, fill: &UnswappedFill) -> Vec<NewSwap> {
     // `bid` is the scaled bid, which a fill at the end of the ramp leaves
     // empty; `bid_asset` is the auction's own, recorded at fill time.
@@ -1081,6 +1101,7 @@ mod tests {
     use super::*;
     use crate::chain::rpc::RpcClient;
     use crate::chain::xdr::{AuctionType, FillPercent};
+    use crate::chain::TxHash;
     use crate::config::Secret;
     use crate::notifier::{LogChannel, Notifier};
     use crate::store::{FillRecord, Store};
@@ -1527,5 +1548,19 @@ mod tests {
             bid_asset: None,
         };
         assert!(fill_key(&fill).is_none());
+    }
+
+    /// The filler re-reads its wallet only when this says so, so a swap
+    /// that landed must say so and one that never left must not.
+    #[test]
+    fn only_a_swap_that_may_have_left_moves_the_wallet() {
+        let landed = Ok(TxOutcome::Succeeded {
+            hash: TxHash([1_u8; 32]),
+            ledger: 9,
+            return_value: None,
+        });
+        assert!(may_have_sent(&landed));
+        assert!(may_have_sent(&Err(QueueError::Closed)));
+        assert!(!may_have_sent(&Err(QueueError::ShuttingDown)));
     }
 }

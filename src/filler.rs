@@ -629,10 +629,15 @@ impl<'a> Filler<'a> {
         // ends the tick; every other swap failure is recorded on its own
         // row and does not retry the fill. Absent when swaps are disabled.
         // Not once shutdown has begun: a swap can always wait for the next run.
+        // A swap that may have landed moved two wallet balances, so the
+        // next plan re-reads them, as it would after a fill or an unwind.
         if let Some(engine) = self.swap.as_ref().filter(|_| !*shutdown.borrow()) {
-            engine
+            if engine
                 .pass(self.store, self.rpc, self.pools, tick, queue, execute)
-                .await?;
+                .await?
+            {
+                pass.state.inventory_stale = true;
+            }
         }
         // Once per tick, after the unwind passes: a gauge, not an
         // accumulator, so what it reports is what this whole tick left
