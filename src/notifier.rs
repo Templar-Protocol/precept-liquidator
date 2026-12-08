@@ -125,6 +125,16 @@ pub enum NotificationKind {
     /// an approaching alert does not suppress the liquidatable one when
     /// the position crosses the liquidation threshold.
     PositionApproaching,
+    /// Seized collateral was not swapped. The route was missing, the quote
+    /// was worse than the oracle allows, or the wallet does not yet hold
+    /// the collateral. `account` is the asset, so one pool's collateral
+    /// does not silence another's. The fill itself is unchanged.
+    SwapSkipped,
+    /// A swap was submitted and did not land, or it was claimed and then
+    /// lost. It is not retried once its attempt budget is spent, and a
+    /// claim whose outcome was never recorded is not retried at all.
+    /// `account` is the asset.
+    SwapFailed,
 }
 
 impl NotificationKind {
@@ -147,6 +157,8 @@ impl NotificationKind {
             Self::ReserveUnpriced => "reserve_unpriced",
             Self::PositionEligible => "position_eligible",
             Self::PositionApproaching => "position_approaching",
+            Self::SwapSkipped => "swap_skipped",
+            Self::SwapFailed => "swap_failed",
         }
     }
 
@@ -169,6 +181,8 @@ impl NotificationKind {
             "reserve_unpriced" => Self::ReserveUnpriced,
             "position_eligible" => Self::PositionEligible,
             "position_approaching" => Self::PositionApproaching,
+            "swap_skipped" => Self::SwapSkipped,
+            "swap_failed" => Self::SwapFailed,
             _ => return None,
         })
     }

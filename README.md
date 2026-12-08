@@ -63,14 +63,18 @@ default for exactly that reason:
   are read from the environment only: a signing key passed on the command
   line is readable from `/proc/<pid>/cmdline`, `ps` and `docker inspect`.
 
-**A fill unwinds to the wallet and holds; nothing is sold.** After a live
-fill lands — and once at startup, for whatever position is already
-there — the filler repays the debt it took from its own wallet and
-withdraws its collateral to that wallet: everything but the primary
-asset, and the primary down to `min_primary_collateral`. It never trades
-one asset for another, so profit sits in the wallet as whatever assets the
-position happened to hold, not as a single settled currency; converting it
-is an operator decision this bot does not make for you.
+**A fill unwinds to the wallet and holds.** After a live fill lands — and
+once at startup, for whatever position is already there — the filler
+repays the debt it took from its own wallet and withdraws its collateral
+to that wallet: everything but the primary asset, and the primary down to
+`min_primary_collateral`. It does not trade one asset for another unless
+`SWAP_ENABLED=true`. That asks Precept's swaps API to sell the seized
+collateral for the pool's bid asset, checks the unsigned transaction the
+API returns, and submits it with the filler key. A dry run builds that
+same unsigned transaction for the filler, runs the same check, and does
+not sign it. It is off by default, so
+with it unset the profit sits in the wallet as whatever assets the
+position happened to hold.
 `min_primary_collateral` is primary collateral supplied to the pool — the
 filler's position there, not its wallet balance — and the startup pass
 makes it the most primary collateral you should expect the bot to leave

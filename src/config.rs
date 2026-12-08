@@ -671,6 +671,32 @@ pub struct ServiceConfig {
     /// `TELEGRAM_BOT_TOKEN` nor `TELEGRAM_CHAT_ID` is set; either alone is
     /// a startup error.
     pub telegram: Option<TelegramConfig>,
+    /// Selling seized collateral back to the bid asset through Precept's
+    /// swaps API. Disabled unless `SWAP_ENABLED=true`.
+    pub swap: SwapConfig,
+}
+
+/// Collateral-to-bid swaps after a fill. Disabled by default, and a dry
+/// run that enables it quotes and logs without signing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapConfig {
+    /// `SWAP_ENABLED`. False unless set to the literal `true`.
+    pub enabled: bool,
+    /// `SWAP_API_URL`, with no credentials in it.
+    pub api_url: String,
+    /// `SWAP_API_KEY`. Required when [`Self::enabled`] is true. Rendered
+    /// redacted.
+    pub api_key: Option<Secret>,
+    /// `SWAP_MAX_SLIPPAGE_BPS`, 1 to 5000.
+    pub max_slippage_bps: u32,
+    /// `SWAP_XLM_RESERVE` in stroops. The native floor is this or
+    /// `XLM_FEE_RESERVE`, whichever is greater.
+    pub xlm_reserve: i128,
+    /// `SWAP_MIN_VALUE_USD` in 7-decimal fixed point. Zero disables the
+    /// dust floor.
+    pub min_value_usd: i128,
+    /// The bot's `DRY_RUN`. An enabled dry run quotes and does not sign.
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -1068,6 +1094,49 @@ pub struct Args {
     /// An optional static file of pool-to-account lists.
     #[arg(long, env = "SEED_FILE")]
     pub seed_file: Option<std::path::PathBuf>,
+
+    /// After a confirmed fill, sell seized collateral for the pool's bid
+    /// asset through Precept's swaps API. Off unless this is the literal
+    /// `true`. `ALERT_ONLY=true` refuses it: alert-only never starts the
+    /// filler. `DRY_RUN=true` allows it and only quotes and logs.
+    #[arg(
+        long,
+        env = "SWAP_ENABLED",
+        num_args = 0..=1,
+        default_value = "false",
+        default_missing_value = "true",
+        value_parser = strict_bool,
+    )]
+    pub swap_enabled: bool,
+
+    /// Basis points the swap's minimum out sits under both the oracle and
+    /// the path quote. The swaps API accepts 1 to 5000 and rejects 0.
+    #[arg(
+        long,
+        env = "SWAP_MAX_SLIPPAGE_BPS",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u32).range(1..=5000),
+    )]
+    pub swap_max_slippage_bps: u32,
+
+    /// XLM the swap never spends, in decimal XLM. The native floor is the
+    /// greater of this and `XLM_FEE_RESERVE`.
+    #[arg(long, env = "SWAP_XLM_RESERVE", default_value = "5")]
+    pub swap_xlm_reserve: Decimal7,
+
+    /// Collateral worth less than this, in USD at the pool oracle, is not
+    /// swapped. Zero disables the floor.
+    #[arg(long, env = "SWAP_MIN_VALUE_USD", default_value = "0")]
+    pub swap_min_value_usd: Decimal7,
+
+    /// Precept's swaps API. The path is `/v1/swaps/stellar/quote`. No
+    /// credentials belong in the URL; the key is `SWAP_API_KEY`.
+    #[arg(
+        long,
+        env = "SWAP_API_URL",
+        default_value = "https://api.precept.templarfi.org"
+    )]
+    pub swap_api_url: String,
 }
 
 impl Args {
@@ -1141,12 +1210,12 @@ impl Args {
         })
     }
 
-    /// The service configuration, reading all three secrets from the
-    /// environment: `DATABASE_URL`, `RPC_API_KEY` and `TELEGRAM_BOT_TOKEN`.
-    /// An empty value counts as absent for each, the same as the variable
-    /// not being set at all.
+    /// The service configuration, reading the secrets from the environment:
+    /// `DATABASE_URL`, `RPC_API_KEY`, `TELEGRAM_BOT_TOKEN` and
+    /// `SWAP_API_KEY`. An empty value counts as absent for each, the same
+    /// as the variable not being set at all.
     pub fn service(&self) -> Result<ServiceConfig, LiquidatorError> {
-        self.service_with_secrets(
+        self.service_with_swap_key(
             std::env::var("DATABASE_URL")
                 .ok()
                 .filter(|url| !url.is_empty()),
@@ -1156,6 +1225,9 @@ impl Args {
             std::env::var("TELEGRAM_BOT_TOKEN")
                 .ok()
                 .filter(|token| !token.is_empty()),
+            std::env::var("SWAP_API_KEY")
+                .ok()
+                .filter(|key| !key.is_empty()),
         )
     }
 
@@ -1173,6 +1245,19 @@ impl Args {
         database_url: Option<String>,
         rpc_api_key: Option<String>,
         telegram_bot_token: Option<String>,
+    ) -> Result<ServiceConfig, LiquidatorError> {
+        self.service_with_swap_key(database_url, rpc_api_key, telegram_bot_token, None)
+    }
+
+    /// [`Self::service_with_secrets`] plus `SWAP_API_KEY`, which is not a
+    /// clap field. An empty key counts as absent. The key is required only
+    /// when `SWAP_ENABLED=true`, and it is never echoed in an error.
+    pub fn service_with_swap_key(
+        &self,
+        database_url: Option<String>,
+        rpc_api_key: Option<String>,
+        telegram_bot_token: Option<String>,
+        swap_api_key: Option<String>,
     ) -> Result<ServiceConfig, LiquidatorError> {
         let telegram_bot_token = telegram_bot_token.filter(|token| !token.is_empty());
         let telegram_chat_id = self
@@ -1198,6 +1283,7 @@ impl Args {
                 ))
             }
         };
+        let swap = self.swap_config(swap_api_key)?;
         let chain = self.chain_with_secret(rpc_api_key)?;
         let database_url = database_url
             .ok_or_else(|| LiquidatorError::Config("DATABASE_URL is required".to_string()))?;
@@ -1274,6 +1360,42 @@ impl Args {
             ),
             http,
             telegram,
+            swap,
+        })
+    }
+
+    /// The collateral-swap settings. The key is required only when the
+    /// swap is enabled, and a refused key is never echoed.
+    fn swap_config(&self, api_key: Option<String>) -> Result<SwapConfig, LiquidatorError> {
+        if self.swap_enabled && self.alert_only {
+            return Err(LiquidatorError::Config(
+                "SWAP_ENABLED cannot be combined with ALERT_ONLY: alert-only does not start \
+                 the filler, so a swap would never run"
+                    .to_string(),
+            ));
+        }
+        let api_key = api_key.filter(|key| !key.is_empty());
+        // Checked even when disabled: the URL is in the resolved
+        // configuration either way, and a credential in it would be printed.
+        check_swap_url(&self.swap_api_url)?;
+        if self.swap_enabled {
+            let key = api_key.as_deref().ok_or_else(|| {
+                LiquidatorError::Config("SWAP_ENABLED requires SWAP_API_KEY".to_string())
+            })?;
+            if !swap_key_is_header_safe(key) {
+                return Err(LiquidatorError::Config(
+                    "SWAP_API_KEY is not a valid header value".to_string(),
+                ));
+            }
+        }
+        Ok(SwapConfig {
+            enabled: self.swap_enabled,
+            api_url: self.swap_api_url.clone(),
+            api_key: api_key.map(Secret::new),
+            max_slippage_bps: self.swap_max_slippage_bps,
+            xlm_reserve: self.swap_xlm_reserve.get(),
+            min_value_usd: self.swap_min_value_usd.get(),
+            dry_run: self.dry_run,
         })
     }
 
@@ -1338,6 +1460,69 @@ impl Args {
             ));
         }
         Ok(keys)
+    }
+}
+
+/// `true` when `key` can be an HTTP header value: visible ASCII, no space
+/// at either end. The key itself is not returned.
+fn swap_key_is_header_safe(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty() && bytes.iter().all(|byte| (33..=126).contains(byte))
+}
+
+/// `SWAP_API_URL` is `https` (or `http` on loopback only, for local tests)
+/// and carries no userinfo. A key in the URL would land in logs and in the
+/// process environment's command line when a shell expands it; the key is a
+/// header, and cleartext `http` to a remote host would send both
+/// `SWAP_API_KEY` and the unsigned transaction over the wire unencrypted.
+fn check_swap_url(url: &str) -> Result<(), LiquidatorError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| LiquidatorError::Config("SWAP_API_URL must be a valid URL".to_string()))?;
+    let authority_has_at = url.split_once("://").is_some_and(|(_, rest)| {
+        rest.split('/')
+            .next()
+            .is_some_and(|auth| auth.contains('@'))
+    });
+    if !parsed.username().is_empty() || parsed.password().is_some() || authority_has_at {
+        return Err(LiquidatorError::Config(
+            "SWAP_API_URL must not carry credentials".to_string(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(LiquidatorError::Config(
+            "SWAP_API_URL must not carry a query string or fragment".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(LiquidatorError::Config(
+            "SWAP_API_URL must name a host".to_string(),
+        ));
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if matches!(host, "localhost" | "127.0.0.1" | "[::1]") => Ok(()),
+        "http" => Err(LiquidatorError::Config(
+            "SWAP_API_URL must use https unless the host is localhost, 127.0.0.1 or [::1]"
+                .to_string(),
+        )),
+        _ => Err(LiquidatorError::Config(
+            "SWAP_API_URL must be an https URL (or http on loopback)".to_string(),
+        )),
+    }
+}
+
+/// The swap warning a dry run logs. Enabling the swap in a dry run quotes
+/// and records the plan, and signs nothing.
+#[must_use]
+pub fn swap_warnings(config: &ServiceConfig) -> Vec<String> {
+    if config.swap.enabled && config.dry_run {
+        vec![
+            "SWAP_ENABLED is set with DRY_RUN: the unsigned transaction is validated \
+              and logged, and nothing is signed or submitted"
+                .to_string(),
+        ]
+    } else {
+        Vec::new()
     }
 }
 
@@ -1612,6 +1797,11 @@ mod tests {
             "HTTP_BIND_ADDR",
             "HEALTH_MAX_LAG_LEDGERS",
             "TELEGRAM_CHAT_ID",
+            "SWAP_ENABLED",
+            "SWAP_MAX_SLIPPAGE_BPS",
+            "SWAP_XLM_RESERVE",
+            "SWAP_MIN_VALUE_USD",
+            "SWAP_API_URL",
         ] {
             assert!(
                 std::env::var_os(name).is_none(),
@@ -3077,6 +3267,152 @@ supported_lot = ["*"]
         assert!(rendered.contains("Secret(<redacted>)"));
     }
 
+    #[test]
+    fn swaps_are_off_unless_enabled_and_the_key_is_not_logged() {
+        let args = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+        ]);
+        assert!(!args.swap_enabled);
+        assert_eq!(args.swap_max_slippage_bps, 100);
+        assert_eq!(args.swap_xlm_reserve.get(), 50_000_000);
+        assert_eq!(args.swap_min_value_usd.get(), 0);
+        assert_eq!(args.swap_api_url, "https://api.precept.templarfi.org");
+        let config = args
+            .service_with_secrets(Some("postgres://x".to_string()), None, None)
+            .expect("configuration");
+        assert!(!config.swap.enabled);
+        assert!(config.swap.api_key.is_none());
+        assert!(swap_warnings(&config).is_empty());
+
+        let enabled = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--swap-enabled",
+            "true",
+            "--dry-run",
+            "true",
+        ]);
+        let error = enabled
+            .service_with_swap_key(Some("postgres://x".to_string()), None, None, None)
+            .expect_err("a key is required");
+        assert!(error.to_string().contains("SWAP_API_KEY"), "{error}");
+        assert!(!error.to_string().contains("secret-value"), "{error}");
+
+        let config = enabled
+            .service_with_swap_key(
+                Some("postgres://x".to_string()),
+                None,
+                None,
+                Some("secret-value".to_string()),
+            )
+            .expect("dry-run swap");
+        assert!(config.swap.enabled);
+        assert!(config.dry_run);
+        assert_eq!(
+            config.swap.api_key.as_ref().unwrap().expose(),
+            "secret-value"
+        );
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("secret-value"), "{rendered}");
+        assert_eq!(swap_warnings(&config).len(), 1);
+    }
+
+    #[test]
+    fn an_enabled_swap_refuses_alert_only_and_a_url_with_credentials() {
+        let alert = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--swap-enabled",
+            "true",
+            "--alert-only",
+            "true",
+        ]);
+        let error = alert
+            .service_with_swap_key(
+                Some("postgres://x".to_string()),
+                None,
+                None,
+                Some("secret-value".to_string()),
+            )
+            .expect_err("alert-only refuses a swap");
+        assert!(error.to_string().contains("ALERT_ONLY"), "{error}");
+
+        let bad_url = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--swap-enabled",
+            "true",
+            "--dry-run",
+            "false",
+            "--swap-api-url",
+            "https://user:secret-value@example.invalid",
+        ]);
+        let error = bad_url
+            .service_with_swap_key(
+                Some("postgres://x".to_string()),
+                None,
+                None,
+                Some("secret-value".to_string()),
+            )
+            .expect_err("credentials in the URL are refused");
+        assert!(error.to_string().contains("credentials"), "{error}");
+        assert!(!error.to_string().contains("secret-value"), "{error}");
+
+        // Disabled too: the URL is in the resolved configuration either way.
+        let disabled = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--swap-api-url",
+            "https://user:secret-value@example.invalid",
+        ]);
+        let error = disabled
+            .service_with_secrets(Some("postgres://x".to_string()), None, None)
+            .expect_err("credentials in a disabled URL are refused");
+        assert!(!error.to_string().contains("secret-value"), "{error}");
+    }
+
+    #[test]
+    fn swap_url_requires_https_except_for_loopback() {
+        assert!(check_swap_url("https://api.precept.templarfi.org").is_ok());
+        assert!(check_swap_url("http://127.0.0.1:8080").is_ok());
+        assert!(check_swap_url("http://localhost:8080").is_ok());
+        assert!(check_swap_url("http://[::1]:8080").is_ok());
+
+        let remote_http = check_swap_url("http://api.precept.templarfi.org")
+            .expect_err("cleartext remote http must be refused");
+        assert!(remote_http.to_string().contains("https"), "{remote_http}");
+
+        assert!(check_swap_url("https://@api.precept.templarfi.org").is_err());
+        assert!(check_swap_url("https://api.precept.templarfi.org?key=x").is_err());
+        assert!(check_swap_url("ftp://api.precept.templarfi.org").is_err());
+    }
+
     /// A setting's spelling, `[A-Z][A-Z0-9_]*`. The reference tabulates
     /// the pools file's keys in the same shape as its settings, and those
     /// are lowercase, so this is what keeps them out.
@@ -3099,6 +3435,7 @@ supported_lot = ["*"]
             "TELEGRAM_BOT_TOKEN",
             "FILLER_SECRET_KEY",
             "AUCTIONEER_SECRET_KEY",
+            "SWAP_API_KEY",
             "RUST_LOG",
         ];
         let mut real: std::collections::BTreeSet<String> = Args::command()

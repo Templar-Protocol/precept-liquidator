@@ -1,0 +1,141 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT fill_key, pool, asset_in, asset_out,\n                      b_tokens::text AS \"b_tokens!\", dry_run, status, attempts, waits,\n                      swap_tx_hash, detail\n               FROM swaps\n               WHERE status = 'submitted' AND dry_run = false\n               ORDER BY created_at, fill_key, asset_in",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "fill_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "fill_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pool",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "pool"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "asset_in",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "asset_in"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "asset_out",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "asset_out"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "b_tokens!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "dry_run",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "dry_run"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "waits",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "waits"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "swap_tx_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "swap_tx_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "detail"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "19a1a1f8c4d2a765061a1711dcff1f8be1758a1a90299d4e229ebf0a4f6b534b"
+}

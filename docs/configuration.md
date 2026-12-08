@@ -316,3 +316,64 @@ interval crosses, which is not a readiness bound at all.
 `FAILURE_NOTIFICATION_COOLDOWN_HOURS` at `0` is refused for the matching
 reason on the notification side: it would suppress nothing, notifying on
 every tick.
+
+## 9. Swapping seized collateral
+
+Off unless `SWAP_ENABLED=true`. After a confirmed live fill lands and
+the unwind has withdrawn the collateral to the filler's wallet, the bot
+asks Precept's swaps API (`POST /v1/swaps/stellar/quote` on
+`SWAP_API_URL`) to sell that collateral for the pool's bid asset. Failed,
+expired, unknown-outcome and historical fills without a recorded
+`succeeded` status are not discovered for live swapping, and dry-run
+fills are isolated from live execution. The collateral is sold for the
+auction's bid asset as recorded when the fill was made, so a fill at the
+end of the ramp (`free-fill`, the default), which takes on no bid, still
+has one. The service returns the swap as one operation (`operationXdr`).
+The bot verifies the network, pinned mainnet router and entry point
+(`aquarius`, `sushi`, or `soroswap` router/aggregator), argument
+positions (assets, route, filler recipient, input amount and minimum
+out), and exact `SourceAccount` authorization tree, and refuses an
+operation that names its own source. It then submits that operation on
+the filler's existing queue, which builds the transaction with the filler
+as its source; the envelope the service also returns is never read, since
+its sequence number would race the queue. At most one swap is submitted
+per filler tick, because each waits for its on-chain outcome inside the
+tick and fills must not wait behind it.
+
+The minimum out is the stricter of the pool oracle and the path quote,
+each reduced by `SWAP_MAX_SLIPPAGE_BPS`. A path quote worse than the
+slipped oracle is not signed. Native XLM is never spent below the
+greater of `SWAP_XLM_RESERVE` and `XLM_FEE_RESERVE`. Collateral worth
+less than `SWAP_MIN_VALUE_USD` at the oracle is left in the wallet.
+
+Quote amounts are each token's own base units. The service reads
+`decimals()` for a `C…` id (7 for `native` and every classic SAC) and
+echoes that on the quote. The bot refuses a quote whose decimals do not
+match the pool reserve. earnUSDC is 13 and deJAAA is 18; neither is
+treated as 7. Aquarius encodes `in_amount` and `out_min` as `u128`.
+Sushi and Soroswap encode their amounts as `i128`. The wrong width is
+refused.
+
+A missing route, a missing trustline or a transaction that does not pass
+the check is skipped and reported (`swap_skipped`). The fill is not
+failed and not retried. A swap that was claimed and then lost — the
+process stopped before the outcome was recorded — is not sent again: it
+is marked failed once, with its transaction hash when one was named, and
+reported once (`swap_failed`).
+
+`SWAP_ENABLED=true` with `ALERT_ONLY=true` is a startup error: alert-only
+does not start the filler. `SWAP_ENABLED=true` with `DRY_RUN=true` is
+allowed. A dry run sends the filler as `sourceAccount`, so the service
+builds the unsigned transaction, and the bot runs the same check it
+would before signing. It logs that the check passed and does not sign
+or submit. A dry run with no filler account skips the swap. `check-config`
+warns about that and does not call the API.
+
+| Variable | Default | Constraint |
+|---|---|---|
+| `SWAP_ENABLED` | `false` | Only `true` or `false`. `true` requires `SWAP_API_KEY`, and refuses `ALERT_ONLY=true`. With `DRY_RUN=true` the bot builds and validates the unsigned transaction and does not sign. |
+| `SWAP_API_URL` | `https://api.precept.templarfi.org` | `https`, or `http` only for loopback (`localhost`, `127.0.0.1`, `[::1]`), with no userinfo, query string or fragment. The quote path is `/v1/swaps/stellar/quote`. |
+| `SWAP_API_KEY` | unset | Secret, read from the environment only, sent as the `X-API-Key` header. Required when `SWAP_ENABLED=true`. Never logged. |
+| `SWAP_MAX_SLIPPAGE_BPS` | `100` | 1 to 5000. Applied to the oracle value and to the path quote; the higher floor is what the transaction must enforce. |
+| `SWAP_XLM_RESERVE` | `5` | Decimal XLM left unsold, in addition to never going below `XLM_FEE_RESERVE`. The floor is the greater of the two. |
+| `SWAP_MIN_VALUE_USD` | `0` | Oracle USD value below which a seized balance is not swapped. `0` disables the floor. |

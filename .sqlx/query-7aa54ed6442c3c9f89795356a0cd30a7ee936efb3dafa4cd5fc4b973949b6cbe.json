@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE swaps\n             SET status = $3, swap_tx_hash = $4, detail = $5, updated_at = now()\n             WHERE fill_key = $1 AND asset_in = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7aa54ed6442c3c9f89795356a0cd30a7ee936efb3dafa4cd5fc4b973949b6cbe"
+}

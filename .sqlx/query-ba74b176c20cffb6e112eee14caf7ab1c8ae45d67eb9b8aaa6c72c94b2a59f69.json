@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO fills (pool, account, auction_type, fill_ledger, percent, bid, lot,\n                                 bid_value, lot_value, est_profit, dry_run)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::numeric, $9::text::numeric,\n                     $10::text::numeric, $11)\n             RETURNING id",
+  "query": "INSERT INTO fills (pool, account, auction_type, fill_ledger, percent, bid, lot,\n                                 bid_value, lot_value, est_profit, dry_run, bid_asset)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::numeric, $9::text::numeric,\n                     $10::text::numeric, $11, $12)\n             RETURNING id",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,13 @@
         "Text",
         "Text",
         "Text",
-        "Bool"
+        "Bool",
+        "Text"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "ecf884306e3dfa5f3fb72f8e65cb491fe6e19bc6395842da00e90fd733434a8e"
+  "hash": "ba74b176c20cffb6e112eee14caf7ab1c8ae45d67eb9b8aaa6c72c94b2a59f69"
 }

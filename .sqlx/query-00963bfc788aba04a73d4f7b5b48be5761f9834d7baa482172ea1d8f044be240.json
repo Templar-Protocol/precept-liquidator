@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE swaps\n             SET waits = waits + 1, updated_at = now()\n             WHERE fill_key = $1 AND asset_in = $2 AND status = 'pending'\n             RETURNING waits",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "waits",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "waits"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "00963bfc788aba04a73d4f7b5b48be5761f9834d7baa482172ea1d8f044be240"
+}

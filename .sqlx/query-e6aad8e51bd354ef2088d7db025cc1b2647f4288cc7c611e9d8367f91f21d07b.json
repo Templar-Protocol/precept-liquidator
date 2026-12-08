@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE fills SET tx_hash = $2, tx_status = $3 WHERE id = $1 AND tx_hash IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6aad8e51bd354ef2088d7db025cc1b2647f4288cc7c611e9d8367f91f21d07b"
+}

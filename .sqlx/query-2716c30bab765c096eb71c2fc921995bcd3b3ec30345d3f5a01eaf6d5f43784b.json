@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE swaps\n             SET attempts = attempts + 1, detail = $3, updated_at = now(),\n                 status = CASE WHEN attempts + 1 >= $4 THEN 'failed' ELSE status END\n             WHERE fill_key = $1 AND asset_in = $2 AND status = 'pending'\n             RETURNING attempts",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "swaps",
+            "name": "attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2716c30bab765c096eb71c2fc921995bcd3b3ec30345d3f5a01eaf6d5f43784b"
+}

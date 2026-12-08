@@ -93,6 +93,7 @@ use crate::metrics::{Attempt, Metrics, SkipLabel};
 use crate::notifier::{Delivery, Notification, NotificationKind, Notifier, Severity};
 use crate::queue::{QueueError, SubmissionQueue};
 use crate::store::{Store, StoreError, TrackedAuction};
+use crate::swap::SwapEngine;
 
 /// The whole of the auction, and the largest percent any plan may name.
 /// The executor's one re-plan is the only thing that lowers it (ruling
@@ -447,6 +448,15 @@ pub enum FillerError {
 /// subtractions saturate on purpose — a fill ledger already passed is
 /// "within reach", and a planned ledger ahead of this tick (a watch that
 /// coalesced) is "just planned" — both being the safe reading.
+/// The only asset `amounts` names, or `None` when it names none or several.
+fn single_asset(amounts: &BTreeMap<String, i128>) -> Option<String> {
+    let mut assets = amounts.keys();
+    match (assets.next(), assets.next()) {
+        (Some(asset), None) => Some(asset.clone()),
+        _ => None,
+    }
+}
+
 fn due(
     row: &TrackedAuction,
     planned_at: Option<u32>,
@@ -521,6 +531,9 @@ pub struct Filler<'a> {
     /// through it is a lock and an integer, and nothing it answers is
     /// read back by anything that plans, simulates or sends (spec §8).
     metrics: Arc<Metrics>,
+    /// Sells seized collateral after the unwind. `None` unless
+    /// `SWAP_ENABLED=true`, so a run that never set it does not quote.
+    swap: Option<SwapEngine>,
 }
 
 impl<'a> Filler<'a> {
@@ -551,7 +564,16 @@ impl<'a> Filler<'a> {
             inventory,
             notifier,
             metrics,
+            swap: None,
         }
+    }
+
+    /// The swaps pass. Absent unless the run enabled it, and every
+    /// existing caller of [`Filler::new`] stays on the disabled path.
+    #[must_use]
+    pub fn with_swap(mut self, engine: SwapEngine) -> Self {
+        self.swap = Some(engine);
+        self
     }
 
     /// One tick, per configured pool, in the six steps the module doc sets
@@ -602,6 +624,23 @@ impl<'a> Filler<'a> {
         }
         self.unwind_passes(&mut pass, execute, queue, shutdown)
             .await?;
+        // After the unwind, so a withdrawal landed on this same queue is
+        // in the wallet before a swap tries to spend it. A store failure
+        // ends the tick; every other swap failure is recorded on its own
+        // row and does not retry the fill. Absent when swaps are disabled.
+        // Not once shutdown has begun: a swap can always wait for the next run.
+        // A swap that may have landed moved two wallet balances, so the
+        // next plan re-reads them, as it would after a fill or an unwind.
+        if let Some(engine) = self.swap.as_ref().filter(|_| !*shutdown.borrow()) {
+            if engine
+                .pass(
+                    self.store, self.rpc, self.pools, tick, queue, execute, shutdown,
+                )
+                .await?
+            {
+                pass.state.inventory_stale = true;
+            }
+        }
         // Once per tick, after the unwind passes: a gauge, not an
         // accumulator, so what it reports is what this whole tick left
         // held rather than what any one plan took mid-walk.
@@ -1152,7 +1191,7 @@ impl<'a> Filler<'a> {
         pass: &mut Pass<'_>,
     ) -> Result<bool, FillerError> {
         let Some(outcome) = self
-            .execute_once(context, row, auction.block, draft, queue, pass)
+            .execute_once(context, row, auction, draft, queue, pass)
             .await?
         else {
             return Ok(false);
@@ -1235,7 +1274,7 @@ impl<'a> Filler<'a> {
             return Ok(false);
         }
         let Some(outcome) = self
-            .execute_once(context, row, auction.block, &draft, queue, pass)
+            .execute_once(context, row, auction, &draft, queue, pass)
             .await?
         else {
             return Ok(false);
@@ -1268,18 +1307,21 @@ impl<'a> Filler<'a> {
     /// demands. `None` means nothing was executed and the reason is
     /// already counted or logged.
     ///
-    /// `start_ledger` is the chain entry's `block` — the auction this
-    /// draft was planned against — because both skips counted here are
-    /// decided after the entry was read. See [`Filler::count_skip`].
+    /// `auction` is the chain entry this draft was planned against. Its
+    /// `block` keys both skips counted here, which are decided after the
+    /// entry was read (see [`Filler::count_skip`]), and its unscaled bid is
+    /// what the fill records as its bid asset: the tracked row can still
+    /// name an earlier auction for the same account.
     async fn execute_once(
         &self,
         context: &PoolPass<'_>,
         row: &TrackedAuction,
-        start_ledger: u32,
+        auction: &AuctionData,
         draft: &FillDraft,
         queue: Option<&SubmissionQueue>,
         pass: &mut Pass<'_>,
     ) -> Result<Option<ExecOutcome>, FillerError> {
+        let start_ledger = auction.block;
         // From 500 on, `delete_stale_auction` stops refusing. It is
         // permissionless and deletes nothing by itself, so this is not a
         // refusal — but a plan aimed past it is racing anyone willing to
@@ -1335,6 +1377,7 @@ impl<'a> Filler<'a> {
             user: row.account.clone(),
             draft: draft.clone(),
             priority,
+            bid_asset: single_asset(&auction.bid),
         };
         match self.executor.execute(&plan, settlement, queue).await {
             Ok(outcome) => Ok(Some(outcome)),
@@ -4283,7 +4326,7 @@ mod tests {
             .execute_once(
                 &context,
                 &tracked(harness::USER_ONE, &auction),
-                auction.block,
+                &auction,
                 &draft,
                 None,
                 &mut pass,
@@ -4423,7 +4466,7 @@ mod tests {
             .execute_once(
                 &context,
                 &tracked(harness::USER_ONE, &auction),
-                auction.block,
+                &auction,
                 &draft,
                 None,
                 &mut pass,
