@@ -1375,6 +1375,9 @@ impl Args {
             ));
         }
         let api_key = api_key.filter(|key| !key.is_empty());
+        // Checked even when disabled: the URL is in the resolved
+        // configuration either way, and a credential in it would be printed.
+        check_swap_url(&self.swap_api_url)?;
         if self.swap_enabled {
             let key = api_key.as_deref().ok_or_else(|| {
                 LiquidatorError::Config("SWAP_ENABLED requires SWAP_API_KEY".to_string())
@@ -1384,7 +1387,6 @@ impl Args {
                     "SWAP_API_KEY is not a valid header value".to_string(),
                 ));
             }
-            check_swap_url(&self.swap_api_url)?;
         }
         Ok(SwapConfig {
             enabled: self.swap_enabled,
@@ -3375,6 +3377,23 @@ supported_lot = ["*"]
             )
             .expect_err("credentials in the URL are refused");
         assert!(error.to_string().contains("credentials"), "{error}");
+        assert!(!error.to_string().contains("secret-value"), "{error}");
+
+        // Disabled too: the URL is in the resolved configuration either way.
+        let disabled = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--swap-api-url",
+            "https://user:secret-value@example.invalid",
+        ]);
+        let error = disabled
+            .service_with_secrets(Some("postgres://x".to_string()), None, None)
+            .expect_err("credentials in a disabled URL are refused");
         assert!(!error.to_string().contains("secret-value"), "{error}");
     }
 

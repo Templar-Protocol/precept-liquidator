@@ -95,11 +95,12 @@ impl QuoteError {
     pub fn terminal(&self) -> bool {
         match self {
             Self::Rejected { status, code } => {
-                matches!(*status, 400 | 401 | 403 | 404 | 422)
-                    || matches!(
-                        code.as_str(),
-                        "no-liquidity" | "invalid-asset" | "stellar-route-unexecutable"
-                    )
+                *status < 500
+                    && (matches!(*status, 400 | 401 | 403 | 404 | 422)
+                        || matches!(
+                            code.as_str(),
+                            "no-liquidity" | "invalid-asset" | "stellar-route-unexecutable"
+                        ))
             }
             Self::Shape(_) => true,
             Self::Transport(_) => false,
@@ -206,8 +207,15 @@ impl SwapClient {
                 code,
             });
         }
-        let parsed: RawQuote =
-            serde_json::from_slice(&bytes).map_err(|error| QuoteError::Shape(error.to_string()))?;
+        // Position only: serde's own text can quote the value it refused,
+        // and this reaches logs, `swaps.detail` and notifications.
+        let parsed: RawQuote = serde_json::from_slice(&bytes).map_err(|error| {
+            QuoteError::Shape(format!(
+                "the quote body is not the spec's shape (line {}, column {})",
+                error.line(),
+                error.column()
+            ))
+        })?;
         parsed.into_quote()
     }
 }
@@ -227,8 +235,13 @@ fn error_code(bytes: &[u8]) -> String {
     let Some(kind) = kind else {
         return "http".to_string();
     };
+    // Only a token is kept: the code reaches logs, `swaps.detail` and
+    // notifications, so it must not carry a newline or arbitrary text.
     let code = kind.rsplit(['/', '#']).next().unwrap_or("http");
-    if code.is_empty() || code == "blank" || code.len() > 64 || code.contains(' ') {
+    let token = code
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    if code.is_empty() || code == "blank" || code.len() > 64 || !token {
         "http".to_string()
     } else {
         code.to_string()
@@ -437,6 +450,26 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("no-liquidity"), "{text}");
         assert!(!text.contains("this text is not the code"), "{text}");
+    }
+
+    #[test]
+    fn an_error_code_is_a_token_or_http() {
+        let code =
+            |kind: &str| error_code(serde_json::json!({ "type": kind }).to_string().as_bytes());
+        assert_eq!(code("https://x/errors/no-liquidity"), "no-liquidity");
+        assert_eq!(code("https://x/errors/no-liq\nuidity"), "http");
+        assert_eq!(code("https://x/errors/key=abc"), "http");
+    }
+
+    #[test]
+    fn a_5xx_is_retried_whatever_its_problem_type() {
+        let rejected = |status, code: &str| QuoteError::Rejected {
+            status,
+            code: code.to_string(),
+        };
+        assert!(!rejected(503, "stellar-route-unexecutable").terminal());
+        assert!(rejected(422, "no-liquidity").terminal());
+        assert!(rejected(409, "stellar-route-unexecutable").terminal());
     }
 
     #[tokio::test]

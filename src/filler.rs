@@ -628,7 +628,8 @@ impl<'a> Filler<'a> {
         // in the wallet before a swap tries to spend it. A store failure
         // ends the tick; every other swap failure is recorded on its own
         // row and does not retry the fill. Absent when swaps are disabled.
-        if let Some(engine) = &self.swap {
+        // Not once shutdown has begun: a swap can always wait for the next run.
+        if let Some(engine) = self.swap.as_ref().filter(|_| !*shutdown.borrow()) {
             engine
                 .pass(self.store, self.rpc, self.pools, tick, queue, execute)
                 .await?;
@@ -1183,7 +1184,7 @@ impl<'a> Filler<'a> {
         pass: &mut Pass<'_>,
     ) -> Result<bool, FillerError> {
         let Some(outcome) = self
-            .execute_once(context, row, auction.block, draft, queue, pass)
+            .execute_once(context, row, auction, draft, queue, pass)
             .await?
         else {
             return Ok(false);
@@ -1266,7 +1267,7 @@ impl<'a> Filler<'a> {
             return Ok(false);
         }
         let Some(outcome) = self
-            .execute_once(context, row, auction.block, &draft, queue, pass)
+            .execute_once(context, row, auction, &draft, queue, pass)
             .await?
         else {
             return Ok(false);
@@ -1299,18 +1300,21 @@ impl<'a> Filler<'a> {
     /// demands. `None` means nothing was executed and the reason is
     /// already counted or logged.
     ///
-    /// `start_ledger` is the chain entry's `block` — the auction this
-    /// draft was planned against — because both skips counted here are
-    /// decided after the entry was read. See [`Filler::count_skip`].
+    /// `auction` is the chain entry this draft was planned against. Its
+    /// `block` keys both skips counted here, which are decided after the
+    /// entry was read (see [`Filler::count_skip`]), and its unscaled bid is
+    /// what the fill records as its bid asset: the tracked row can still
+    /// name an earlier auction for the same account.
     async fn execute_once(
         &self,
         context: &PoolPass<'_>,
         row: &TrackedAuction,
-        start_ledger: u32,
+        auction: &AuctionData,
         draft: &FillDraft,
         queue: Option<&SubmissionQueue>,
         pass: &mut Pass<'_>,
     ) -> Result<Option<ExecOutcome>, FillerError> {
+        let start_ledger = auction.block;
         // From 500 on, `delete_stale_auction` stops refusing. It is
         // permissionless and deletes nothing by itself, so this is not a
         // refusal — but a plan aimed past it is racing anyone willing to
@@ -1366,7 +1370,7 @@ impl<'a> Filler<'a> {
             user: row.account.clone(),
             draft: draft.clone(),
             priority,
-            bid_asset: single_asset(&row.bid),
+            bid_asset: single_asset(&auction.bid),
         };
         match self.executor.execute(&plan, settlement, queue).await {
             Ok(outcome) => Ok(Some(outcome)),
@@ -4315,7 +4319,7 @@ mod tests {
             .execute_once(
                 &context,
                 &tracked(harness::USER_ONE, &auction),
-                auction.block,
+                &auction,
                 &draft,
                 None,
                 &mut pass,
@@ -4455,7 +4459,7 @@ mod tests {
             .execute_once(
                 &context,
                 &tracked(harness::USER_ONE, &auction),
-                auction.block,
+                &auction,
                 &draft,
                 None,
                 &mut pass,

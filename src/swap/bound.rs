@@ -76,6 +76,13 @@ pub fn dest_min(
             "slippage basis points are outside 1..=5000",
         )));
     }
+    // A zero collateral price would zero the oracle floor and leave the
+    // path quote as the only bound; a zero bid price fails as a divisor.
+    if price_in <= 0 || price_out <= 0 {
+        return Err(BoundError::Math(MathError::InvalidInput(
+            "oracle prices must be positive",
+        )));
+    }
     let oracle_value = mul_floor(amount_in, price_in, scalar_in)?;
     let oracle_out = mul_floor(oracle_value, scalar_out, price_out)?;
     let keep = BPS_DENOMINATOR - i128::from(slippage_bps);
@@ -254,8 +261,16 @@ mod tests {
 
     #[test]
     fn a_zero_price_is_an_error() {
-        let error = dest_min(SCALAR, XLM_PRICE, SCALAR, 0, SCALAR, SCALAR, 100).unwrap_err();
-        assert!(matches!(error, BoundError::Math(MathError::DivisionByZero)));
+        // A zero bid price, and a zero collateral price, which as a
+        // multiplier would otherwise leave the path quote as the only floor.
+        for (price_in, price_out) in [(XLM_PRICE, 0), (0, SCALAR)] {
+            let error =
+                dest_min(SCALAR, price_in, SCALAR, price_out, SCALAR, SCALAR, 100).unwrap_err();
+            assert!(matches!(
+                error,
+                BoundError::Math(MathError::InvalidInput(_))
+            ));
+        }
     }
 
     #[test]

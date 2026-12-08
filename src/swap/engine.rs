@@ -7,10 +7,12 @@
 //! accept is a skipped row and a notification.
 //!
 //! Idempotency is the `swaps` table. A row is claimed (`pending` to
-//! `submitted`) before it is enqueued. A restart that finds a claim with
-//! no transaction hash marks it failed and does not send it again, because
-//! it cannot prove the previous process sent nothing. A claim that has a
-//! hash stays `submitted` and is not sent again either.
+//! `submitted`) before it is enqueued, and goes back to `pending` only
+//! after a failure that provably sent nothing. Once the startup gate is
+//! open, a claim still `submitted` from earlier — a restart, a queue that
+//! closed before it answered, an outcome left unknown — is marked failed
+//! once, its hash kept when it has one, and never sent again: nothing
+//! proves it was not sent.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,10 +76,11 @@ pub struct SwapEngine {
     min_value_usd: i128,
     dry_run: bool,
     notifier: std::sync::Arc<Notifier>,
-    /// Set once a pass has handed a swap to the queue. A swap waits on its
-    /// on-chain outcome inside the filler's tick, so one per tick keeps a
-    /// burst of fills from waiting behind sales that can always wait.
-    sent: AtomicBool,
+    /// Set once a pass has quoted a swap. A quote can take the API's whole
+    /// timeout and a swap waits on its on-chain outcome, both inside the
+    /// filler's tick, so one per tick keeps a burst of fills from waiting
+    /// behind sales that can always wait.
+    quoted: AtomicBool,
 }
 
 impl SwapEngine {
@@ -117,7 +120,7 @@ impl SwapEngine {
             min_value_usd: config.min_value_usd,
             dry_run: config.dry_run,
             notifier,
-            sent: AtomicBool::new(false),
+            quoted: AtomicBool::new(false),
         })
     }
 
@@ -144,8 +147,10 @@ impl SwapEngine {
         queue: Option<&SubmissionQueue>,
         execute: bool,
     ) -> Result<(), StoreError> {
-        self.sent.store(false, Ordering::Relaxed);
-        if !self.dry_run {
+        self.quoted.store(false, Ordering::Relaxed);
+        // Behind the startup gate: during that delay an earlier process may
+        // still be waiting on a claim of its own.
+        if !self.dry_run && execute {
             self.close_unresolved(store).await?;
         }
         self.discover(store).await?;
@@ -289,8 +294,10 @@ impl SwapEngine {
         queue: Option<&SubmissionQueue>,
         execute: bool,
     ) -> Result<(), StoreError> {
-        // The rest stay pending for a later tick, untouched.
-        if self.sent.load(Ordering::Relaxed) {
+        // The rest stay pending for a later tick, untouched, and so does
+        // every armed row until the startup gate opens: nothing before the
+        // gate may finish a row it would have sent.
+        if self.quoted.load(Ordering::Relaxed) || (!self.dry_run && !execute) {
             return Ok(());
         }
         let Some(reserve) = reserves
@@ -409,15 +416,6 @@ impl SwapEngine {
                     .await;
             }
         }
-        if !self.dry_run && !execute {
-            tracing::debug!(
-                pool = row.pool,
-                asset = row.asset_in,
-                amount,
-                "swap is planned and the startup delay has not elapsed"
-            );
-            return Ok(());
-        }
         if self.dry_run && self.filler.is_none() {
             return self
                 .skip(
@@ -435,6 +433,7 @@ impl SwapEngine {
         } else {
             None
         };
+        self.quoted.store(true, Ordering::Relaxed);
         let quote = match self
             .client
             .quote(
@@ -751,10 +750,9 @@ impl SwapEngine {
             );
             return Ok(());
         };
-        self.sent.store(true, Ordering::Relaxed);
         let Some(queue) = queue else {
             store
-                .release_swap(&row.fill_key, &row.asset_in, "no submission queue")
+                .release_swap(&row.fill_key, &row.asset_in, "no submission queue", true)
                 .await?;
             return Ok(());
         };
@@ -815,10 +813,26 @@ impl SwapEngine {
                 self.after_attempt(store, row, attempts, None, &detail)
                     .await?;
             }
-            Err(error) => {
+            Err(QueueError::ShuttingDown) => {
+                // Dequeued after shutdown began and never attempted.
                 store
-                    .release_swap(&row.fill_key, &row.asset_in, &error.to_string())
+                    .release_swap(
+                        &row.fill_key,
+                        &row.asset_in,
+                        "the bot was shutting down; not attempted",
+                        true,
+                    )
                     .await?;
+            }
+            Err(QueueError::Closed) => {
+                // The worker is gone, and it may have sent this swap before
+                // its reply was lost. The claim stays `submitted`, so
+                // recovery fails it once rather than sending it again.
+                tracing::warn!(
+                    pool = row.pool,
+                    asset = row.asset_in,
+                    "the swap queue closed before it answered; the claim is kept"
+                );
             }
         }
         Ok(())
@@ -845,7 +859,7 @@ impl SwapEngine {
             );
         } else {
             store
-                .release_swap(&row.fill_key, &row.asset_in, detail)
+                .release_swap(&row.fill_key, &row.asset_in, detail, false)
                 .await?;
         }
         Ok(())

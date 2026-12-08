@@ -1493,21 +1493,26 @@ impl Store {
 
     /// Puts a claimed swap back to `pending` after a failure that sent
     /// nothing. A row that already has a hash is left where it is: that
-    /// transaction may still land, and it is not sent again.
+    /// transaction may still land, and it is not sent again. `refund`
+    /// gives back the attempt the claim counted, for a claim that was
+    /// never attempted at all, so the cap counts only real attempts.
     pub async fn release_swap(
         &self,
         fill_key: &str,
         asset_in: &str,
         detail: &str,
+        refund: bool,
     ) -> Result<(), StoreError> {
         sqlx::query!(
             "UPDATE swaps
-             SET status = 'pending', detail = $3, updated_at = now()
+             SET status = 'pending', detail = $3, updated_at = now(),
+                 attempts = attempts - CASE WHEN $4 THEN 1 ELSE 0 END
              WHERE fill_key = $1 AND asset_in = $2
                AND status = 'submitted' AND swap_tx_hash IS NULL",
             fill_key,
             asset_in,
             detail,
+            refund,
         )
         .execute(&self.pool)
         .await?;
@@ -2831,7 +2836,7 @@ mod tests {
             .await
             .expect("fail closed");
         store
-            .release_swap(&key, "CLOT", "would retry")
+            .release_swap(&key, "CLOT", "would retry", false)
             .await
             .expect("release of a failed row");
         assert_eq!(
