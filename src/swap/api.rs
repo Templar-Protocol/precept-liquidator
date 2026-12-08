@@ -220,9 +220,23 @@ impl SwapClient {
     }
 }
 
-/// The problem type's last segment (`…/errors/no-liquidity`), or `http`
-/// when the body is not a problem document. `detail` is left out: it is
-/// free text and a gateway page can echo the request.
+/// The problem codes the swaps API emits (`…/errors/<code>`). Any other
+/// type is reported as `http`: the code reaches logs, `swaps.detail` and
+/// notifications, and a type outside this list may carry anything, a
+/// credential included.
+const KNOWN_CODES: [&str; 7] = [
+    "no-liquidity",
+    "invalid-asset",
+    "stellar-route-unexecutable",
+    "invalid-parameter",
+    "unavailable",
+    "provider-error",
+    "internal",
+];
+
+/// The problem type's last segment when it is one of [`KNOWN_CODES`], or
+/// `http`. `detail` is left out: it is free text and a gateway page can
+/// echo the request.
 fn error_code(bytes: &[u8]) -> String {
     #[derive(Deserialize)]
     struct Body {
@@ -235,17 +249,11 @@ fn error_code(bytes: &[u8]) -> String {
     let Some(kind) = kind else {
         return "http".to_string();
     };
-    // Only a token is kept: the code reaches logs, `swaps.detail` and
-    // notifications, so it must not carry a newline or arbitrary text.
     let code = kind.rsplit(['/', '#']).next().unwrap_or("http");
-    let token = code
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-    if code.is_empty() || code == "blank" || code.len() > 64 || !token {
-        "http".to_string()
-    } else {
-        code.to_string()
-    }
+    KNOWN_CODES
+        .iter()
+        .find(|known| **known == code)
+        .map_or_else(|| "http".to_string(), |known| (*known).to_string())
 }
 
 fn parse_units(text: &str, field: &str) -> Result<i128, QuoteError> {
@@ -453,12 +461,13 @@ mod tests {
     }
 
     #[test]
-    fn an_error_code_is_a_token_or_http() {
+    fn an_error_code_is_a_known_code_or_http() {
         let code =
             |kind: &str| error_code(serde_json::json!({ "type": kind }).to_string().as_bytes());
         assert_eq!(code("https://x/errors/no-liquidity"), "no-liquidity");
         assert_eq!(code("https://x/errors/no-liq\nuidity"), "http");
-        assert_eq!(code("https://x/errors/key=abc"), "http");
+        // A bare token that is not a known code may be a credential.
+        assert_eq!(code("https://x/errors/secret123"), "http");
     }
 
     #[test]

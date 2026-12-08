@@ -17,6 +17,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tokio::sync::watch;
+
 use crate::chain::pool::PoolReader;
 use crate::chain::rpc::RpcClient;
 use crate::chain::tx::{Priority, TxOutcome};
@@ -143,6 +145,7 @@ impl SwapEngine {
     ///
     /// [`StoreError`] only. A quote, a chain read or a refused transaction
     /// is recorded on the row and logged. The fill is not retried.
+    #[allow(clippy::too_many_arguments)]
     pub async fn pass(
         &self,
         store: &Store,
@@ -151,6 +154,7 @@ impl SwapEngine {
         tick: LedgerTick,
         queue: Option<&SubmissionQueue>,
         execute: bool,
+        shutdown: &watch::Receiver<bool>,
     ) -> Result<bool, StoreError> {
         self.quoted.store(false, Ordering::Relaxed);
         self.sent.store(false, Ordering::Relaxed);
@@ -173,7 +177,7 @@ impl SwapEngine {
                 continue;
             }
             match self
-                .pass_pool(store, rpc, pool, tick, &rows, queue, execute)
+                .pass_pool(store, rpc, pool, tick, &rows, queue, execute, shutdown)
                 .await
             {
                 Ok(()) => {}
@@ -247,6 +251,7 @@ impl SwapEngine {
         rows: &[&SwapRow],
         queue: Option<&SubmissionQueue>,
         execute: bool,
+        shutdown: &watch::Receiver<bool>,
     ) -> Result<(), ChainOrStore> {
         let reader = PoolReader::new(rpc, &pool.address);
         let snapshot = reader.snapshot(&[]).await?;
@@ -275,6 +280,11 @@ impl SwapEngine {
             }
         }
         for row in rows {
+            // Shutdown can begin during the reads above. A swap already
+            // enqueued still reports its outcome; no new one starts.
+            if *shutdown.borrow() {
+                break;
+            }
             self.one(
                 store,
                 row,
@@ -885,7 +895,7 @@ impl SwapEngine {
             return self.skip(store, row, &detail).await;
         }
         let attempts = store
-            .note_swap_attempt(&row.fill_key, &row.asset_in, &detail)
+            .note_swap_attempt(&row.fill_key, &row.asset_in, &detail, MAX_ATTEMPTS)
             .await?;
         tracing::warn!(
             pool = row.pool,
@@ -894,10 +904,8 @@ impl SwapEngine {
             %error,
             "swap quote failed"
         );
+        // `note_swap_attempt` has already failed the row at the cap.
         if attempts >= MAX_ATTEMPTS {
-            store
-                .finish_swap(&row.fill_key, &row.asset_in, FAILED, None, &detail)
-                .await?;
             self.notify(
                 &row.pool,
                 &row.asset_in,
@@ -1274,7 +1282,15 @@ mod tests {
         let engine = test_engine(server.uri(), false);
         let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
         engine
-            .pass(&store, &rpc, &[], sample_tick(), None, true)
+            .pass(
+                &store,
+                &rpc,
+                &[],
+                sample_tick(),
+                None,
+                true,
+                &watch::channel(false).1,
+            )
             .await
             .expect("pass");
         assert!(store.submitted_swaps().await.expect("submitted").is_empty());
@@ -1286,6 +1302,44 @@ mod tests {
         .expect("row");
         assert_eq!(status, "failed");
         assert_eq!(kept.as_deref(), Some(hash.as_str()));
+    }
+
+    /// The failed quote that reaches the cap fails the row in the same
+    /// update, so no crash can leave a pending row at the cap.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_capped_quote_failure_fails_the_row_at_once(db: sqlx::PgPool) {
+        let store = Store::from_pool(db);
+        store
+            .insert_swaps(&[NewSwap {
+                fill_key: "abc".to_string(),
+                pool: "POOL".to_string(),
+                asset_in: "CLOT".to_string(),
+                asset_out: "CBID".to_string(),
+                b_tokens: 12,
+                dry_run: false,
+                status: "pending".to_string(),
+                detail: None,
+            }])
+            .await
+            .expect("insert");
+        for expected in 1..MAX_ATTEMPTS {
+            let attempts = store
+                .note_swap_attempt("abc", "CLOT", "quote failed", MAX_ATTEMPTS)
+                .await
+                .expect("note");
+            assert_eq!(attempts, expected);
+            assert_eq!(store.pending_swaps(false).await.expect("pending").len(), 1);
+        }
+        let attempts = store
+            .note_swap_attempt("abc", "CLOT", "quote failed", MAX_ATTEMPTS)
+            .await
+            .expect("note");
+        assert_eq!(attempts, MAX_ATTEMPTS);
+        assert!(store
+            .pending_swaps(false)
+            .await
+            .expect("pending")
+            .is_empty());
     }
 
     /// A claim that survived a restart with no transaction hash is failed
@@ -1315,11 +1369,27 @@ mod tests {
         let engine = test_engine(server.uri(), false);
         let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
         engine
-            .pass(&store, &rpc, &[], sample_tick(), None, true)
+            .pass(
+                &store,
+                &rpc,
+                &[],
+                sample_tick(),
+                None,
+                true,
+                &watch::channel(false).1,
+            )
             .await
             .expect("pass");
         engine
-            .pass(&store, &rpc, &[], sample_tick(), None, true)
+            .pass(
+                &store,
+                &rpc,
+                &[],
+                sample_tick(),
+                None,
+                true,
+                &watch::channel(false).1,
+            )
             .await
             .expect("again");
         let status = sqlx::query_scalar!("SELECT status FROM swaps WHERE fill_key = 'abc'")
@@ -1441,7 +1511,15 @@ mod tests {
         let engine = test_engine(server.uri(), false);
         let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
         engine
-            .pass(&store, &rpc, &[], sample_tick(), None, true)
+            .pass(
+                &store,
+                &rpc,
+                &[],
+                sample_tick(),
+                None,
+                true,
+                &watch::channel(false).1,
+            )
             .await
             .expect("armed pass");
 
@@ -1506,7 +1584,15 @@ mod tests {
         let engine = test_engine(server.uri(), true);
         let rpc = RpcClient::new("http://127.0.0.1:9", None).expect("rpc");
         engine
-            .pass(&store, &rpc, &[], sample_tick(), None, false)
+            .pass(
+                &store,
+                &rpc,
+                &[],
+                sample_tick(),
+                None,
+                false,
+                &watch::channel(false).1,
+            )
             .await
             .expect("dry pass");
 

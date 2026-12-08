@@ -633,7 +633,9 @@ impl<'a> Filler<'a> {
         // next plan re-reads them, as it would after a fill or an unwind.
         if let Some(engine) = self.swap.as_ref().filter(|_| !*shutdown.borrow()) {
             if engine
-                .pass(self.store, self.rpc, self.pools, tick, queue, execute)
+                .pass(
+                    self.store, self.rpc, self.pools, tick, queue, execute, shutdown,
+                )
                 .await?
             {
                 pass.state.inventory_stale = true;

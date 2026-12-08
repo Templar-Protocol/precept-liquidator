@@ -1452,22 +1452,26 @@ impl Store {
     }
 
     /// Counts a quote that failed before anything was claimed. The row
-    /// stays `pending`. The new attempt count is what the caller compares
-    /// with its cap.
+    /// stays `pending` until the count reaches `cap`, and becomes `failed`
+    /// in that same update, so a crash cannot leave a pending row at the
+    /// cap. Answers the new count, or 0 when the row was not pending.
     pub async fn note_swap_attempt(
         &self,
         fill_key: &str,
         asset_in: &str,
         detail: &str,
+        cap: i32,
     ) -> Result<i32, StoreError> {
         let row = sqlx::query!(
             "UPDATE swaps
-             SET attempts = attempts + 1, detail = $3, updated_at = now()
+             SET attempts = attempts + 1, detail = $3, updated_at = now(),
+                 status = CASE WHEN attempts + 1 >= $4 THEN 'failed' ELSE status END
              WHERE fill_key = $1 AND asset_in = $2 AND status = 'pending'
              RETURNING attempts",
             fill_key,
             asset_in,
             detail,
+            cap,
         )
         .fetch_optional(&self.pool)
         .await?;
