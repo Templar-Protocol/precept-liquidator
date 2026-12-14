@@ -53,7 +53,7 @@ RUN cargo build --locked --release --bin liquidator
 # Pinned by digest for the same reproducibility reason as the builder stage.
 # To refresh deliberately:
 #   docker buildx imagetools inspect debian:bookworm-slim
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # ca-certificates: TLS to the RPC / price / notification endpoints this bot
 #                  will talk to — verified through rustls's own root store,
