@@ -143,8 +143,8 @@ TELEGRAM_CHAT_ID=...
 # SEED_FILE=./seed.toml
 ```
 
-`pools.example.toml` includes the USPC/USDC mainnet pool. A commented
-placeholder marks earnUSDC/USDC until that pool's address is pinned. A
+`pools.example.toml` includes the USPC/USDC and savUSD/USDC mainnet pools. A
+commented placeholder marks earnUSDC/USDC until that pool's address is pinned. A
 pool the public market list omits can set `seed_file` on its `[[pools]]`
 table; the file has the same `[accounts]` shape as `SEED_FILE`.
 

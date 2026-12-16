@@ -3523,6 +3523,15 @@ supported_lot = ["*"]
             }),
             "pools.example.toml must carry the USPC/USDC market"
         );
+        assert!(
+            example.iter().any(|pool| {
+                pool.address == "CAVE7QQLFHUQ77J424SKM4DMFBAA3SQ3YP33YOO5KECYZCVXEGZF6MFP"
+                    && pool.name.as_deref() == Some("savUSD/USDC")
+                    && pool.primary_asset
+                        == "CBW5332J2RUTSOIUESSNBNLESPEIEUG6G4LOQOAM6IP3ANORCMN5CPQB"
+            }),
+            "pools.example.toml must carry the savUSD/USDC market"
+        );
     }
 
     /// What `scripts/testnet/run-bot.sh` does to the environment it hands

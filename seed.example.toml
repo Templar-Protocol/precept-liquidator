@@ -17,6 +17,9 @@
 # API omits can also point its own seed_file at a file of this shape.
 "CAQUAPB65UWMBBXGLANN7PCJ5XI6W2RKNMP6EAD3BIWD2RYEU6G755NZ" = []
 
+# Gami Labs Pool - savUSD/USDC. Empty until borrowers are known.
+"CAVE7QQLFHUQ77J424SKM4DMFBAA3SQ3YP33YOO5KECYZCVXEGZF6MFP" = []
+
 # Precept - deJAAA/USDC, and one of its borrowers. A pool the bot is not
 # configured to follow is ignored here, so this entry seeds nothing unless
 # the pools file names that market too.

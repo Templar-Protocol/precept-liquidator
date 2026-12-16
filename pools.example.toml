@@ -4,13 +4,13 @@
 # contents inline as POOLS_TOML for an environment with no volume to mount
 # (see .env.example) — never both.
 #
-# This example follows two real Precept mainnet markets. XLM/USDC keeps XLM
+# This example follows three real Precept mainnet markets. XLM/USDC keeps XLM
 # as the primary asset: the collateral the bot accumulates from fills and
-# keeps a floor of. USPC/USDC is the second. Precept's deployed markets and
-# their addresses are recorded in Templar-Protocol/precept's
+# keeps a floor of. USPC/USDC and savUSD/USDC are the others. Precept's
+# deployed markets and their addresses are recorded in Templar-Protocol/precept's
 # registry/mainnet.jsonl. Each Precept mainnet market has its own backstop,
-# so watching both in one process requires ALERT_ONLY=true (a trading/filling
-# bot requires every configured pool to share one backstop).
+# so watching more than one in one process requires ALERT_ONLY=true (a
+# trading/filling bot requires every configured pool to share one backstop).
 
 [[pools]]
 # The pool contract: Precept - XLM/USDC.
@@ -121,6 +121,23 @@ supported_lot = ["*"]
 # address. Uncomment and point it at a real file; a missing path is a
 # startup error.
 # seed_file = "uspc-seed.toml"
+
+[[pools]]
+# Gami Labs Pool - savUSD/USDC (savusd-usdc-mainnet-c76a0c5f02c3). savUSD is
+# collateral only (c_factor 84.9575%, l_factor 0), and USDC is the borrow
+# asset. min_primary_collateral is 0 because an alert-only bot holds no
+# position here; a bot that fills this market should set it to at least the
+# savUSD reserve's min_position (1000000000 = 100 savUSD).
+name = "savUSD/USDC"
+address = "CAVE7QQLFHUQ77J424SKM4DMFBAA3SQ3YP33YOO5KECYZCVXEGZF6MFP"
+primary_asset = "CBW5332J2RUTSOIUESSNBNLESPEIEUG6G4LOQOAM6IP3ANORCMN5CPQB" # savUSD
+min_primary_collateral = "0"
+min_health_factor = 1.5
+default_profit_bps = 1000
+force_fill = false
+fill_objective = "free-fill"
+supported_bid = ["CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"] # USDC
+supported_lot = ["*"]
 
 # earnUSDC/USDC. The pool address is not pinned in this example yet.
 # Copy the [[pools]] table above once it is, and set name, address,
