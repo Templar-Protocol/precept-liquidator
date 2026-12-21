@@ -109,13 +109,17 @@ and `position_eligible`, suppressed for
 
 A borrower above that threshold and at or below
 `LIQ_WARN_HF_THRESHOLD` (default `1.01`) raises `position_approaching`
-instead. The message says the position is approaching liquidation and
-names the pool, the account, the health factor and the warn threshold.
-It is a different kind, so its cooldown is separate: an approaching
-alert does not suppress `position_eligible` when the position later
-crosses `LIQ_HF_THRESHOLD`. A position that is already liquidatable
-raises only `position_eligible`. `LIQ_WARN_HF_THRESHOLD` must sit
-strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`.
+instead. The setting accepts a comma-separated list (`1.01,1.02,1.04`)
+for tiered early warnings. The message says the position is approaching
+liquidation and names the pool, the account, the health factor and the
+warn threshold that was crossed. Each tier is a different cooldown, so
+a 1.04 warning does not suppress a later 1.02 or 1.01 warning, and an
+approaching alert does not suppress `position_eligible` when the
+position later crosses `LIQ_HF_THRESHOLD`. A position that crosses
+several tiers in one tick raises only the tightest. A position that is
+already liquidatable raises only `position_eligible`. Every
+`LIQ_WARN_HF_THRESHOLD` value must sit strictly above
+`LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`.
 Setting `ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
 additionally suppresses both `position_eligible` and
 `position_approaching` when every liability is priced and total priced

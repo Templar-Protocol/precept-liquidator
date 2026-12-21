@@ -289,6 +289,7 @@ impl<'a> LedgerPoller<'a> {
             pool: self.pool.to_string(),
             account: None,
             message: format!("{failures} consecutive poll failures; last: {error}"),
+            cooldown_scope: None,
         });
     }
 

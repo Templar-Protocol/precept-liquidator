@@ -284,7 +284,8 @@ pub struct NotificationCooldown {
     pub pool: String,
     /// The account, or empty when the notification names none.
     pub account: String,
-    /// [`crate::notifier::NotificationKind::as_str`].
+    /// [`crate::notifier::Notification::cooldown_label`]: the kind, and
+    /// for an approaching alert the crossed warning threshold.
     pub kind: String,
     /// Unix seconds of the successful delivery.
     pub sent_at: i64,

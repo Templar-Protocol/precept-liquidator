@@ -10,10 +10,14 @@
 //! names, plus [`NotificationKind::PositionEligible`] (a borrower at or
 //! below the liquidation threshold) and
 //! [`NotificationKind::PositionApproaching`] (above that threshold and at
-//! or below the warn threshold). Both use this module's existing `notify`,
+//! or below a warn threshold). Both use this module's existing `notify`,
 //! dedup and [`crate::notifier::telegram::format_text`]; neither adds a
-//! channel. A configured store persists a successful delivery so the
-//! cooldown holds across process runs.
+//! channel. An approaching alert carries the crossed threshold as its
+//! cooldown scope, so each warning tier is its own `(pool, account, kind)`
+//! key and a 1.04 warning does not suppress a later 1.02 warning. A
+//! configured store persists a successful delivery so the cooldown holds
+//! across process runs. The existing `kind` text column holds the scoped
+//! label (`position_approaching:1.04`); no migration is required.
 //!
 //! Spec §8: "Notifier and metrics failures never affect trading" —
 //! [`Notifier::notify`] therefore returns no `Result`, **and does not
@@ -120,10 +124,12 @@ pub enum NotificationKind {
     /// [`Notifier::notify`].
     PositionEligible,
     /// A borrower's health factor is above `LIQ_HF_THRESHOLD` and at or
-    /// below `LIQ_WARN_HF_THRESHOLD`. A different kind from
+    /// below a `LIQ_WARN_HF_THRESHOLD` tier. A different kind from
     /// [`Self::PositionEligible`], so the two cooldowns are independent:
     /// an approaching alert does not suppress the liquidatable one when
-    /// the position crosses the liquidation threshold.
+    /// the position crosses the liquidation threshold. Each warning
+    /// threshold is a further cooldown scope on this kind, so one tier
+    /// does not suppress another.
     PositionApproaching,
     /// Seized collateral was not swapped. The route was missing, the quote
     /// was worse than the oracle allows, or the wallet does not yet hold
@@ -325,7 +331,7 @@ fn expert_account_link(passphrase: &str, account: &str) -> Option<String> {
 
 /// `value` at `decimals`, trailing zeros trimmed. A scale that does not
 /// fit in `i128` is left as the raw integer rather than panicking.
-fn render_scaled(value: i128, decimals: u32) -> String {
+pub(crate) fn render_scaled(value: i128, decimals: u32) -> String {
     let Some(scale) = 10_i128.checked_pow(decimals) else {
         return value.to_string();
     };
@@ -347,7 +353,8 @@ fn render_scaled(value: i128, decimals: u32) -> String {
 }
 
 /// One notification to deliver, and the key [`Notifier`] deduplicates it
-/// by: `(pool, account, kind)`.
+/// by: `(pool, account, kind)`, plus [`Self::cooldown_scope`] when a kind
+/// has more than one independent cooldown.
 #[derive(Debug, Clone)]
 pub struct Notification {
     /// What happened. Part of the dedup key, so two different kinds about
@@ -369,6 +376,47 @@ pub struct Notification {
     /// Human-readable detail. Never a secret: every [`NotificationChannel`]
     /// this bot ever hands one to may log or forward it verbatim.
     pub message: String,
+    /// Extra cooldown discriminator. `None` for every kind except
+    /// [`NotificationKind::PositionApproaching`], where it is the crossed
+    /// warning threshold rendered at 7 decimals (`1.04`). Part of the
+    /// dedup key, so one warning tier does not suppress another.
+    pub cooldown_scope: Option<String>,
+}
+
+impl Notification {
+    /// The label this notification is persisted and restored under,
+    /// without the channel destination prefix. Approaching alerts append
+    /// [`Self::cooldown_scope`] so each warning tier is its own row in
+    /// `notification_cooldowns.kind`.
+    #[must_use]
+    pub fn cooldown_label(&self) -> String {
+        match self.cooldown_scope.as_deref() {
+            Some(scope) if !scope.is_empty() => format!("{}:{scope}", self.kind.as_str()),
+            _ => self.kind.as_str().to_string(),
+        }
+    }
+}
+
+/// The cooldown scope for an approaching alert at `threshold` (7 decimals).
+#[must_use]
+pub(crate) fn approaching_scope(threshold: i128) -> String {
+    render_scaled(threshold, 7)
+}
+
+/// Parses a persisted kind label, with or without an approaching-tier
+/// scope. A label this build does not emit is skipped rather than failing
+/// the restore.
+fn parse_cooldown_label(label: &str) -> Option<(NotificationKind, Option<String>)> {
+    if let Some(scope) = label.strip_prefix("position_approaching:") {
+        if scope.is_empty() || scope.contains(':') {
+            return None;
+        }
+        return Some((
+            NotificationKind::PositionApproaching,
+            Some(scope.to_string()),
+        ));
+    }
+    NotificationKind::from_label(label).map(|kind| (kind, None))
 }
 
 /// Why a [`NotificationChannel`] failed to deliver a [`Notification`].
@@ -481,7 +529,8 @@ pub enum Delivery {
 }
 
 /// The key [`Notifier`] deduplicates by, and when it was last sent.
-type Recent = BTreeMap<(String, Option<String>, NotificationKind), Instant>;
+/// The fourth field is [`Notification::cooldown_scope`].
+type Recent = BTreeMap<(String, Option<String>, NotificationKind, Option<String>), Instant>;
 
 /// Locks `recent`. A poisoned lock is recovered rather than propagated, the
 /// same call [`crate::inventory`]'s `lock` makes: this map holds no
@@ -537,7 +586,11 @@ impl Inner {
     /// the call being rolled back inserted: a concurrent call that has
     /// since sent its own notification for the same key must not be undone
     /// by this one's rollback.
-    fn roll_back(&self, key: &(String, Option<String>, NotificationKind), now: Instant) {
+    fn roll_back(
+        &self,
+        key: &(String, Option<String>, NotificationKind, Option<String>),
+        now: Instant,
+    ) {
         let mut recent = lock(&self.recent);
         if recent.get(key) == Some(&now) {
             recent.remove(key);
@@ -636,7 +689,7 @@ impl Notifier {
             let Some(label) = kind.strip_prefix(&prefix) else {
                 continue;
             };
-            let Some(kind) = NotificationKind::from_label(label) else {
+            let Some((kind, scope)) = parse_cooldown_label(label) else {
                 continue;
             };
             let sent = u64::try_from(sent_at).unwrap_or(0);
@@ -654,7 +707,7 @@ impl Notifier {
             } else {
                 Some(account)
             };
-            recent.insert((pool, account, kind), at);
+            recent.insert((pool, account, kind, scope), at);
         }
         Ok(())
     }
@@ -697,8 +750,12 @@ impl Notifier {
     }
 
     /// Hands `notification` to a delivery task unless the same
-    /// `(pool, account, kind)` was sent within `cooldown` of `now`, or
-    /// [`NOTIFY_IN_FLIGHT`] deliveries are already in flight.
+    /// `(pool, account, kind)` — and, for an approaching alert, the same
+    /// warning threshold — was sent within `cooldown` of `now`, or
+    /// [`NOTIFY_IN_FLIGHT`] deliveries are already in flight. A restored
+    /// cooldown written by a build that stored unscoped
+    /// `position_approaching` still suppresses a scoped approaching alert
+    /// for that account until it expires.
     ///
     /// Returns as soon as the task is spawned: the channel is never
     /// awaited here, so nothing a caller does is ever held up by a
@@ -716,18 +773,9 @@ impl Notifier {
             notification.pool.clone(),
             notification.account.clone(),
             notification.kind,
+            notification.cooldown_scope.clone(),
         );
-        let deduplicated = {
-            let mut recent = lock(&self.inner.recent);
-            match recent.get(&key) {
-                Some(&last) if now.saturating_duration_since(last) < self.inner.cooldown => true,
-                _ => {
-                    recent.insert(key.clone(), now);
-                    false
-                }
-            }
-        };
-        if deduplicated {
+        if self.hold_cooldown(&key, &notification, now) {
             self.inner
                 .record(notification.kind, DeliveryLabel::Deduplicated);
             return Delivery::Deduplicated;
@@ -785,7 +833,7 @@ impl Notifier {
                 let scoped_kind = format!(
                     "{}:{}",
                     inner.channel.destination(),
-                    notification.kind.as_str()
+                    notification.cooldown_label()
                 );
                 let sent_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -817,6 +865,38 @@ impl Notifier {
         });
         self.inner.record(kind, DeliveryLabel::Queued);
         Delivery::Queued
+    }
+
+    /// Whether `notification` is still inside its cooldown. A miss inserts
+    /// `key` at `now` so a later send of the same key is suppressed. A
+    /// restored unscoped `position_approaching` row also holds a scoped
+    /// approaching alert for the same account.
+    fn hold_cooldown(
+        &self,
+        key: &(String, Option<String>, NotificationKind, Option<String>),
+        notification: &Notification,
+        now: Instant,
+    ) -> bool {
+        let mut recent = lock(&self.inner.recent);
+        let cooling = |entry: Option<&Instant>| {
+            entry.is_some_and(|&last| now.saturating_duration_since(last) < self.inner.cooldown)
+        };
+        let legacy = (
+            notification.pool.clone(),
+            notification.account.clone(),
+            NotificationKind::PositionApproaching,
+            None,
+        );
+        let suppressed = cooling(recent.get(key))
+            || (notification.kind == NotificationKind::PositionApproaching
+                && notification.cooldown_scope.is_some()
+                && cooling(recent.get(&legacy)));
+        if suppressed {
+            true
+        } else {
+            recent.insert(key.clone(), now);
+            false
+        }
     }
 
     /// How many deliveries this notifier's channel rejected since startup.
@@ -956,6 +1036,7 @@ mod tests {
             pool: pool.to_string(),
             account: account.map(str::to_string),
             message: "test notification".to_string(),
+            cooldown_scope: None,
         }
     }
 
@@ -1263,6 +1344,7 @@ mod tests {
             pool: "CPOOL".to_string(),
             account: Some(account.to_string()),
             message: mainnet,
+            cooldown_scope: None,
         };
         let text = telegram::format_text(&notification);
         assert!(text.starts_with("[HIGH] position_eligible\n"), "{text}");
@@ -1303,6 +1385,7 @@ mod tests {
             pool: "CPOOL".to_string(),
             account: Some(account.to_string()),
             message: account.to_string(),
+            cooldown_scope: None,
         };
         assert_eq!(notifier.notify(note("a")), Delivery::Queued);
         assert_eq!(notifier.notify(note("b")), Delivery::Queued);
@@ -1327,6 +1410,7 @@ mod tests {
             pool: "CPOOL".to_string(),
             account: Some("acct".to_string()),
             message: "m".to_string(),
+            cooldown_scope: None,
         };
         assert_eq!(
             notifier.notify(note(NotificationKind::PositionApproaching)),
@@ -1373,6 +1457,7 @@ mod tests {
             pool: "CPOOL".to_string(),
             account: Some(account.to_string()),
             message: body,
+            cooldown_scope: None,
         });
         assert!(text.contains("position_approaching"), "{text}");
         assert!(text.contains("pool: CPOOL"), "{text}");
@@ -1396,6 +1481,7 @@ mod tests {
             pool: "CPOOL".to_string(),
             account: Some("acct".to_string()),
             message: "m".to_string(),
+            cooldown_scope: None,
         };
         assert_eq!(
             notifier.notify(note(NotificationKind::PositionApproaching)),
@@ -1428,6 +1514,106 @@ mod tests {
             "a cooldown for one destination must not silence a different destination"
         );
         assert!(other_dest.drain(Duration::from_secs(2)).await);
+        Ok(())
+    }
+
+    /// Each warning tier is its own cooldown key, in memory and in the
+    /// persisted `kind` text, and none of them suppresses
+    /// `position_eligible`. A restored unscoped `position_approaching`
+    /// row from an older build still holds a scoped approaching alert.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn approaching_tiers_keep_independent_persisted_cooldowns(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let recording = Arc::new(RecordingChannel::new(false));
+        let notifier = Notifier::new(Box::new(Arc::clone(&recording)), Duration::from_hours(24))
+            .with_cooldown_store(store.clone());
+        let note = |scope: &str| Notification {
+            kind: NotificationKind::PositionApproaching,
+            severity: Severity::Medium,
+            pool: "CPOOL".to_string(),
+            account: Some("acct".to_string()),
+            message: format!("approaching {scope}"),
+            cooldown_scope: Some(scope.to_string()),
+        };
+        assert_eq!(notifier.notify(note("1.04")), Delivery::Queued);
+        assert_eq!(
+            notifier.notify(note("1.02")),
+            Delivery::Queued,
+            "a 1.04 warning does not suppress a later 1.02 warning"
+        );
+        assert_eq!(
+            notifier.notify(note("1.01")),
+            Delivery::Queued,
+            "a 1.02 warning does not suppress a later 1.01 warning"
+        );
+        assert_eq!(notifier.notify(note("1.04")), Delivery::Deduplicated);
+        assert_eq!(notifier.notify(note("1.02")), Delivery::Deduplicated);
+        assert_eq!(notifier.notify(note("1.01")), Delivery::Deduplicated);
+        assert_eq!(
+            notifier.notify(Notification {
+                kind: NotificationKind::PositionEligible,
+                severity: Severity::High,
+                pool: "CPOOL".to_string(),
+                account: Some("acct".to_string()),
+                message: "eligible".to_string(),
+                cooldown_scope: None,
+            }),
+            Delivery::Queued,
+            "no warning tier suppresses position_eligible"
+        );
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+
+        let restored = Notifier::new(
+            Box::new(Arc::new(RecordingChannel::new(false))),
+            Duration::from_hours(24),
+        );
+        restored.restore_cooldowns(&store).await.expect("restore");
+        assert_eq!(restored.notify(note("1.04")), Delivery::Deduplicated);
+        assert_eq!(restored.notify(note("1.02")), Delivery::Deduplicated);
+        assert_eq!(restored.notify(note("1.01")), Delivery::Deduplicated);
+        assert_eq!(
+            restored.notify(Notification {
+                kind: NotificationKind::PositionEligible,
+                severity: Severity::High,
+                pool: "CPOOL".to_string(),
+                account: Some("acct".to_string()),
+                message: "eligible".to_string(),
+                cooldown_scope: None,
+            }),
+            Delivery::Deduplicated
+        );
+        assert!(restored.drain(Duration::from_secs(2)).await);
+
+        store
+            .remember_notification("CPOOL", "legacy", "recording:position_approaching", {
+                let sent_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                i64::try_from(sent_at).unwrap_or(i64::MAX)
+            })
+            .await
+            .expect("legacy row");
+        let legacy = Notifier::new(
+            Box::new(Arc::new(RecordingChannel::new(false))),
+            Duration::from_hours(24),
+        );
+        legacy.restore_cooldowns(&store).await.expect("restore");
+        assert_eq!(
+            legacy.notify(Notification {
+                kind: NotificationKind::PositionApproaching,
+                severity: Severity::Medium,
+                pool: "CPOOL".to_string(),
+                account: Some("legacy".to_string()),
+                message: "approaching 1.01".to_string(),
+                cooldown_scope: Some("1.01".to_string()),
+            }),
+            Delivery::Deduplicated,
+            "an unscoped approaching cooldown from an older build still holds"
+        );
+        assert!(legacy.drain(Duration::from_secs(2)).await);
         Ok(())
     }
 }

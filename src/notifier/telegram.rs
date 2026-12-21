@@ -328,6 +328,7 @@ mod tests {
             pool: "CPOOLQZ7Y2Y3ZFRUZWNJSVHZ6VQIJDNZL2WW3XLCF74BRJZ2K5V3B7X4".to_string(),
             account: Some("GACCTQZ7Y2Y3ZFRUZWNJSVHZ6VQIJDNZL2WW3XLCF74BRJZ2K5V3B7X".to_string()),
             message: "left 12.3 XLM of collateral unsold".to_string(),
+            cooldown_scope: None,
         }
     }
 

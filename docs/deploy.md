@@ -184,8 +184,9 @@ poller and tracker still run. A borrower whose health factor is at or
 below `LIQ_HF_THRESHOLD` raises `position_eligible` through the same
 Telegram notifier a normal run uses — one message per pool, account and
 kind, on `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (24 by default). A
-borrower above that and at or below `LIQ_WARN_HF_THRESHOLD` (default
-`1.01`) raises `position_approaching` instead, on its own cooldown, so
+borrower above that and at or below a `LIQ_WARN_HF_THRESHOLD` tier
+(default `1.01`, or a list such as `1.01,1.02,1.04`) raises
+`position_approaching` instead, on that tier's own cooldown, so
 the liquidatable alert still fires when the position crosses. Setting
 `ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
 additionally suppresses both alerts when every liability is priced and

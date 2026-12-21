@@ -954,6 +954,7 @@ async fn handle_message(
                              ADR-0008 fork, whose bad_debt event has no call sites — the \
                              bot's default-handling assumptions do not hold here"
                         ),
+                        cooldown_scope: None,
                     });
                 }
                 state.pending.entry(pool).or_default().extend(accounts);
@@ -1040,6 +1041,7 @@ async fn handle_message(
                 pool: pool.clone(),
                 account: None,
                 message: format!("events from ledger {from} to {oldest} are gone; reseeding"),
+                cooldown_scope: None,
             });
             // Recorded before the attempt and cleared only by a seed that
             // reached every source, so a reseed that fails outright is
@@ -1420,7 +1422,7 @@ fn auctioneer_cadence_from(config: &ServiceConfig) -> AuctioneerCadence {
 fn auctioneer_config_from(config: &ServiceConfig, signing: &SigningContext) -> AuctioneerConfig {
     AuctioneerConfig {
         liquidation_health_factor: config.liquidation_health_factor,
-        warn_health_factor: config.warn_health_factor,
+        warn_health_factors: config.warn_health_factors.clone(),
         alert_min_borrow_usd: config.alert_min_borrow_usd,
         target_health_factor: config.target_health_factor,
         plan_iterations: config.plan_iterations,
@@ -1814,6 +1816,7 @@ fn note_act(
                 pool: pool.to_string(),
                 account: Some(account.to_string()),
                 message: format!("creation dropped by the queue: {error}"),
+                cooldown_scope: None,
             });
         }
         Ok(ActOutcome::Skipped(_) | ActOutcome::Refused) | Err(_) => {}
@@ -1866,6 +1869,7 @@ fn note_creation(instruments: &Instruments, pool: &str, outcome: &CreationOutcom
                 pool: pool.to_string(),
                 account: Some(outcome.account.clone()),
                 message,
+                cooldown_scope: None,
             });
         }
         Some(TxOutcome::Failed { .. } | TxOutcome::Expired { .. }) => {
@@ -2585,6 +2589,7 @@ pub(crate) async fn watchdog_loop(
                         silent.as_secs(),
                         deadline.as_secs()
                     ),
+                    cooldown_scope: None,
                 });
             } else if reported.remove(pool) {
                 tracing::info!(
@@ -3780,6 +3785,7 @@ fn reserve_unpriced_notification(pool: &str, asset: &str, unvalued: i64) -> Noti
              pool cannot be valued until it returns; the contract refuses priced actions \
              on them meanwhile, and the bot keeps following the pool"
         ),
+        cooldown_scope: None,
     }
 }
 
@@ -5979,7 +5985,7 @@ mod tests {
             liquidation_health_factor: 9_980_000,
             // Below both golden fixture health factors; see the same field
             // on `auctioneer::config`.
-            warn_health_factor: 9_980_001,
+            warn_health_factors: vec![9_980_001],
             alert_min_borrow_usd: 0,
             target_health_factor: 10_600_000,
             plan_iterations: 5,
@@ -7321,6 +7327,7 @@ mod tests {
                     pool: format!("hold-{index}"),
                     account: None,
                     message: "hold".to_string(),
+                    cooldown_scope: None,
                 }),
                 Delivery::Queued
             );
@@ -8495,7 +8502,7 @@ mod tests {
             full_scan_ledgers: 100,
             scan_health_factor: 11_000_000,
             liquidation_health_factor: 9_980_000,
-            warn_health_factor: 9_980_001,
+            warn_health_factors: vec![9_980_001],
             alert_min_borrow_usd: 0,
             target_health_factor: 10_600_000,
             oracle_scan_ledgers: 10,
@@ -9351,6 +9358,7 @@ mod tests {
                 pool: POOL_A.to_string(),
                 account: None,
                 message: "on its way out".to_string(),
+                cooldown_scope: None,
             }),
             crate::notifier::Delivery::Queued
         );
@@ -9403,6 +9411,7 @@ mod tests {
                 pool: POOL_A.to_string(),
                 account: None,
                 message: "sent just before the panic".to_string(),
+                cooldown_scope: None,
             }),
             crate::notifier::Delivery::Queued
         );
@@ -10105,6 +10114,7 @@ mod tests {
             pool: harness::POOL.to_string(),
             account: Some(harness::USER_ONE.to_string()),
             message: "eligible".to_string(),
+            cooldown_scope: None,
         };
 
         let rejecting = Notifier::new(Box::new(RejectChannel), Duration::from_hours(24));

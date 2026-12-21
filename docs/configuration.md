@@ -36,7 +36,7 @@ also works as a bare command-line switch: `--dry-run` alone means `true`.
 | Variable | Default | Constraint |
 |---|---|---|
 | `DRY_RUN` | `true` | Only `true` or `false` (exact match) parses. `false` requires `FILLER_SECRET_KEY` to be set. |
-| `ALERT_ONLY` | `false` | Only `true` or `false`. `true` requires `DRY_RUN=true` and refuses `FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY`. The auctioneer, filler, unwind and submission queues are not started. A borrower at or below `LIQ_HF_THRESHOLD` raises `position_eligible`, and one above that and at or below `LIQ_WARN_HF_THRESHOLD` raises `position_approaching`, through the existing notifier, in this mode and in a normal run; a positive `ALERT_MIN_BORROW_USD` suppresses both when every liability is priced and total priced borrow is at or under the floor. The two kinds do not share a cooldown. |
+| `ALERT_ONLY` | `false` | Only `true` or `false`. `true` requires `DRY_RUN=true` and refuses `FILLER_SECRET_KEY` and `AUCTIONEER_SECRET_KEY`. The auctioneer, filler, unwind and submission queues are not started. A borrower at or below `LIQ_HF_THRESHOLD` raises `position_eligible`, and one above that and at or below a `LIQ_WARN_HF_THRESHOLD` tier raises `position_approaching`, through the existing notifier, in this mode, in `RUN_MODE=scan-once`, and in a normal run; a positive `ALERT_MIN_BORROW_USD` suppresses both when every liability is priced and total priced borrow is at or under the floor. The two kinds do not share a cooldown, and each warning tier has its own. |
 | `FILLER_SECRET_KEY` | unset | Secret, read from the environment only — never a `clap` argument, so it never appears in argv. Parsed at startup whether or not it signs anything. |
 | `AUCTIONEER_SECRET_KEY` | unset | Secret, same as above. Unset, the auctioneer signs with `FILLER_SECRET_KEY` instead, through the one submission queue that key needs. |
 | `STARTUP_DELAY_LEDGERS` | `0` | Ledgers the chain must advance past the first tick a task sees before that task submits anything. The auctioneer and the filler each count their own. |
@@ -185,7 +185,7 @@ which waits for the ledger the bid is gone) or `earliest-profitable`
 | `FULL_SCAN_LEDGERS` | `1200` | How often the full scan reports the least healthy borrowers, in ledgers. At least 1. |
 | `SCAN_HF_THRESHOLD` | `1.2` | The health factor the full scan reports below (strictly). Must sit strictly above `LIQ_HF_THRESHOLD` (see below). |
 | `LIQ_HF_THRESHOLD` | `0.998` | The health factor at or below which a borrower is liquidatable. Below the contract's own strict threshold of `1.0` on purpose, to absorb rounding and the interest accrued between planning and execution. |
-| `LIQ_WARN_HF_THRESHOLD` | `1.01` | The health factor at or below which a borrower who is not yet liquidatable raises `position_approaching`. Strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`. |
+| `LIQ_WARN_HF_THRESHOLD` | `1.01` | The health factor, or comma-separated health factors, at or below which a borrower who is not yet liquidatable raises `position_approaching`. A single value (`1.01`) is the historical spelling. A list (`1.01,1.02,1.04`) is the tiered one: each threshold is its own warning with its own cooldown, and a position that crosses several in one tick raises only the tightest. Every value is strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`. Invalid, non-finite, empty, or duplicate values are refused at startup. |
 | `ALERT_MIN_BORROW_USD` | `0` | USD floor for `position_eligible` and `position_approaching` alerts. `0` alerts every position in the health-factor band. A positive value is scaled by `10^oracle_decimals` and suppresses the alert when every liability is priced and the integer sum of priced debt is at or under that floor. The oracle's unit is treated as USD. A negative or non-finite value is refused. An unpriced liability, or an overflow, does not suppress the alert. |
 | `SEED_URL` | `https://api.precept.templarfi.org` | The analytics API the tracker seeds its initial tracked-user set from — Precept's public one by default, which lists mainnet markets only, refreshed hourly. An empty value disables it, leaving `SEED_FILE` and any pool's `seed_file` (if set) as the seed sources. |
 | `SEED_HF_MAX` | `10` | Only accounts at or below this health factor are seeded. |
@@ -202,7 +202,17 @@ SCAN_HF_THRESHOLD, so a liquidation threshold at or above it names
 borrowers nothing ever flags for a decision`.
 `LIQ_WARN_HF_THRESHOLD` is checked the same way against both neighbours:
 at or below `LIQ_HF_THRESHOLD` the approaching band is empty, and at or
-above `SCAN_HF_THRESHOLD` the full scan never flags it.
+above `SCAN_HF_THRESHOLD` the full scan never flags it. The same check
+applies to every value in a comma-separated list. Whitespace around a
+comma is ignored. The values are sorted, so `1.04,1.01,1.02` and
+`1.01,1.02,1.04` name the same tiers. A position whose health factor
+crosses several tiers in one observation raises only the tightest
+(lowest) crossed threshold, and a later tick that is still under that
+tier does not fire a looser one. Each tier is persisted as its own
+`notification_cooldowns.kind` (`position_approaching:1.04`), so a 1.04
+warning does not suppress a later 1.02 or 1.01 warning, and none of
+them suppress `position_eligible`. The existing `kind` text column
+already holds those labels; no migration is required.
 
 `ALERT_MIN_BORROW_USD` filters those two alerts and nothing else. `0`,
 the default, sends both for every position in the bands above. A

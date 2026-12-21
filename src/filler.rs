@@ -1108,6 +1108,7 @@ impl<'a> Filler<'a> {
                         message: "the wallet cannot fund the primary asset a fill of this \
                                   auction needs"
                             .to_string(),
+                        cooldown_scope: None,
                     });
                 }
                 self.clear_plan(row).await?;
@@ -1403,6 +1404,7 @@ impl<'a> Filler<'a> {
                     pool: row.pool.clone(),
                     account: Some(row.account.clone()),
                     message: format!("fill dropped by the queue: {error}"),
+                    cooldown_scope: None,
                 });
                 Ok(None)
             }
@@ -1489,6 +1491,7 @@ impl<'a> Filler<'a> {
                     pool: row.pool.clone(),
                     account: Some(row.account.clone()),
                     message: format!("fill landed in ledger {ledger}"),
+                    cooldown_scope: None,
                 });
             }
             Some(TxOutcome::Failed { ledger, .. }) => {
@@ -1499,6 +1502,7 @@ impl<'a> Filler<'a> {
                     pool: row.pool.clone(),
                     account: Some(row.account.clone()),
                     message: format!("fill failed on chain in ledger {ledger}"),
+                    cooldown_scope: None,
                 });
             }
             // Expired is the fee-less half of the same fact: it provably
@@ -1823,6 +1827,7 @@ impl Filler<'_> {
                 "debt the wallet cannot repay remains in {}: {assets}",
                 pool.address
             ),
+            cooldown_scope: None,
         });
         // A notification the notifier never handed to its channel rolls its
         // own dedup entry back, and this one must roll back with it:
@@ -2048,6 +2053,7 @@ impl Filler<'_> {
                  pending and the pass is backing off to every {backoff} ledgers",
                 pool.address
             ),
+            cooldown_scope: None,
         });
     }
 }
@@ -6476,6 +6482,7 @@ mod tests {
                     pool: "pool-holding-a-permit".to_string(),
                     account: Some(format!("acct-{i}")),
                     message: "held until this test releases it".to_string(),
+                    cooldown_scope: None,
                 }),
                 Delivery::Queued
             );
