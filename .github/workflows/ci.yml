@@ -29,7 +29,7 @@ jobs:
       DATABASE_URL: postgres://liquidator:liquidator@127.0.0.1:5432/liquidator
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v1, reads rust-toolchain.toml
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v1, reads rust-toolchain.toml
       - name: Install sqlx-cli
         run: cargo install sqlx-cli --version 0.9.0 --no-default-features --features postgres,rustls --locked
       - name: Apply migrations
@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
   docker:
     runs-on: ubuntu-latest
