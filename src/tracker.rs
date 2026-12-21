@@ -165,40 +165,28 @@ impl<'a> Tracker<'a> {
                     .await?;
             }
             PoolEvent::FillAuction {
-                auction_type,
-                user,
-                fill_percent,
-                ..
+                auction_type, user, ..
             } => {
-                if *fill_percent >= 100 {
-                    self.store.delete_auction(pool, user, *auction_type).await?;
-                } else {
-                    // A partial fill leaves a remainder the contract
-                    // computed; read it rather than subtracting the filled
-                    // side ourselves — the contract owns that arithmetic
-                    // and the entry is authoritative. The remainder carries
-                    // no fill plan of its own, so `percent` starts absent
-                    // again.
-                    let reader = PoolReader::new(self.rpc, pool);
-                    match reader.auction(user, *auction_type).await? {
-                        Some((at, remaining)) => {
-                            self.store
-                                .upsert_auction(&TrackedAuction {
-                                    pool: pool.to_string(),
-                                    account: user.clone(),
-                                    auction_type: *auction_type,
-                                    start_ledger: remaining.block,
-                                    fill_ledger: None,
-                                    percent: None,
-                                    bid: remaining.bid,
-                                    lot: remaining.lot,
-                                    updated_ledger: at,
-                                })
-                                .await?;
-                        }
-                        None => {
-                            self.store.delete_auction(pool, user, *auction_type).await?;
-                        }
+                // Only the ledger entry tells us whether an auction is still open.
+                let reader = PoolReader::new(self.rpc, pool);
+                match reader.auction(user, *auction_type).await? {
+                    Some((at, remaining)) => {
+                        self.store
+                            .upsert_auction(&TrackedAuction {
+                                pool: pool.to_string(),
+                                account: user.clone(),
+                                auction_type: *auction_type,
+                                start_ledger: remaining.block,
+                                fill_ledger: None,
+                                percent: None,
+                                bid: remaining.bid,
+                                lot: remaining.lot,
+                                updated_ledger: at,
+                            })
+                            .await?;
+                    }
+                    None => {
+                        self.store.delete_auction(pool, user, *auction_type).await?;
                     }
                 }
             }
@@ -1061,8 +1049,10 @@ mod tests {
             vec![USER_ONE.to_string()]
         );
 
-        // A full fill names both the liquidated user and the filler, and
-        // does not require reading chain (it only deletes).
+        rpc.expect(
+            "getLedgerEntries",
+            json!({"latestLedger": 11, "entries": []}),
+        );
         let fill = PoolEvent::FillAuction {
             auction_type: AuctionType::UserLiquidation,
             user: USER_ONE.to_string(),
@@ -1146,7 +1136,7 @@ mod tests {
             auction_type: kind,
             user: USER_ONE.to_string(),
             filler: USER_TWO.to_string(),
-            fill_percent: 60,
+            fill_percent: 101, // The entry, not the reported percentage, determines closure.
             filled: AuctionData {
                 bid: bid.clone(),
                 lot: lot.clone(),
@@ -1175,7 +1165,10 @@ mod tests {
             "the ledger it was read at"
         );
 
-        // A full fill deletes the row.
+        rpc.expect(
+            "getLedgerEntries",
+            json!({"latestLedger": 64_271_340, "entries": []}),
+        );
         let full_fill = PoolEvent::FillAuction {
             auction_type: kind,
             user: USER_ONE.to_string(),
