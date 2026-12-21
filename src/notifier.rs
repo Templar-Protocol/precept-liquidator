@@ -15,6 +15,8 @@
 //! channel. An approaching alert carries the crossed threshold as its
 //! cooldown scope, so each warning tier is its own `(pool, account, kind)`
 //! key and a 1.04 warning does not suppress a later 1.02 warning. A
+//! tighter tier that is still cooling does suppress a looser one, so a
+//! recovery bounce does not raise a warning the drop already passed. A
 //! configured store persists a successful delivery so the cooldown holds
 //! across process runs. The existing `kind` text column holds the scoped
 //! label (`position_approaching:1.04`); no migration is required.
@@ -419,6 +421,15 @@ fn parse_cooldown_label(label: &str) -> Option<(NotificationKind, Option<String>
     NotificationKind::from_label(label).map(|kind| (kind, None))
 }
 
+/// The 7-decimal threshold an approaching cooldown scope names, when the
+/// scope is a spelling [`crate::config::Decimal7`] accepts.
+fn approaching_scope_threshold(scope: &str) -> Option<i128> {
+    scope
+        .parse::<crate::config::Decimal7>()
+        .ok()
+        .map(crate::config::Decimal7::get)
+}
+
 /// Why a [`NotificationChannel`] failed to deliver a [`Notification`].
 ///
 /// The text is logged verbatim by [`Notifier`], so a channel must keep
@@ -531,6 +542,40 @@ pub enum Delivery {
 /// The key [`Notifier`] deduplicates by, and when it was last sent.
 /// The fourth field is [`Notification::cooldown_scope`].
 type Recent = BTreeMap<(String, Option<String>, NotificationKind, Option<String>), Instant>;
+
+/// Whether a scoped approaching alert is held by a still-cooling tighter
+/// tier, or by a restored unscoped `position_approaching` row, for the
+/// same pool and account.
+fn approaching_held_by_tighter(
+    recent: &Recent,
+    notification: &Notification,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    if notification.kind != NotificationKind::PositionApproaching {
+        return false;
+    }
+    let Some(scope) = notification.cooldown_scope.as_deref() else {
+        return false;
+    };
+    let Some(threshold) = approaching_scope_threshold(scope) else {
+        return false;
+    };
+    let cooling = |at: &Instant| now.saturating_duration_since(*at) < cooldown;
+    recent.iter().any(|((pool, account, kind, other), at)| {
+        if pool != &notification.pool
+            || account != &notification.account
+            || *kind != NotificationKind::PositionApproaching
+            || !cooling(at)
+        {
+            return false;
+        }
+        match other.as_deref() {
+            None => true,
+            Some(other) => approaching_scope_threshold(other).is_some_and(|held| held < threshold),
+        }
+    })
+}
 
 /// Locks `recent`. A poisoned lock is recovered rather than propagated, the
 /// same call [`crate::inventory`]'s `lock` makes: this map holds no
@@ -870,7 +915,9 @@ impl Notifier {
     /// Whether `notification` is still inside its cooldown. A miss inserts
     /// `key` at `now` so a later send of the same key is suppressed. A
     /// restored unscoped `position_approaching` row also holds a scoped
-    /// approaching alert for the same account.
+    /// approaching alert for the same account. A tighter approaching tier
+    /// that is still cooling holds every looser tier for that account, so
+    /// a recovery bounce does not raise a warning the drop already passed.
     fn hold_cooldown(
         &self,
         key: &(String, Option<String>, NotificationKind, Option<String>),
@@ -881,16 +928,8 @@ impl Notifier {
         let cooling = |entry: Option<&Instant>| {
             entry.is_some_and(|&last| now.saturating_duration_since(last) < self.inner.cooldown)
         };
-        let legacy = (
-            notification.pool.clone(),
-            notification.account.clone(),
-            NotificationKind::PositionApproaching,
-            None,
-        );
         let suppressed = cooling(recent.get(key))
-            || (notification.kind == NotificationKind::PositionApproaching
-                && notification.cooldown_scope.is_some()
-                && cooling(recent.get(&legacy)));
+            || approaching_held_by_tighter(&recent, notification, now, self.inner.cooldown);
         if suppressed {
             true
         } else {
@@ -1614,6 +1653,77 @@ mod tests {
             "an unscoped approaching cooldown from an older build still holds"
         );
         assert!(legacy.drain(Duration::from_secs(2)).await);
+        Ok(())
+    }
+
+    /// A tighter approaching tier that is still cooling holds a looser
+    /// one, including after a restore. Once the tighter cooldown expires,
+    /// the looser tier can fire. One tier expiring does not release a
+    /// looser tier while a tighter one is still cooling.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_tighter_approaching_cooldown_holds_a_looser_tier(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let recording = Arc::new(RecordingChannel::new(false));
+        let cooldown = Duration::from_secs(2);
+        let notifier = Notifier::new(Box::new(Arc::clone(&recording)), cooldown)
+            .with_cooldown_store(store.clone());
+        let note = |scope: &str| Notification {
+            kind: NotificationKind::PositionApproaching,
+            severity: Severity::Medium,
+            pool: "CPOOL".to_string(),
+            account: Some("acct".to_string()),
+            message: format!("approaching {scope}"),
+            cooldown_scope: Some(scope.to_string()),
+        };
+        let t0 = Instant::now();
+        assert_eq!(notifier.notify_at(note("1.01"), t0), Delivery::Queued);
+        assert_eq!(
+            notifier.notify_at(note("1.02"), t0),
+            Delivery::Deduplicated,
+            "a recovery into the 1.02 band is silent while 1.01 is cooling"
+        );
+        assert_eq!(
+            notifier.notify_at(note("1.04"), t0),
+            Delivery::Deduplicated,
+            "a bounce into the 1.04 band is silent while 1.01 is cooling"
+        );
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+
+        let restored = Notifier::new(Box::new(Arc::new(RecordingChannel::new(false))), cooldown);
+        restored.restore_cooldowns(&store).await.expect("restore");
+        assert_eq!(
+            restored.notify(note("1.02")),
+            Delivery::Deduplicated,
+            "a restored tighter cooldown still holds a looser tier"
+        );
+
+        let later = t0 + Duration::from_secs(3);
+        assert_eq!(
+            notifier.notify_at(note("1.02"), later),
+            Delivery::Queued,
+            "the looser tier is re-enabled after the tighter cooldown expires"
+        );
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+
+        let staggered = Notifier::new(
+            Box::new(Arc::new(RecordingChannel::new(false))),
+            Duration::from_secs(4),
+        );
+        let t1 = Instant::now();
+        assert_eq!(staggered.notify_at(note("1.04"), t1), Delivery::Queued);
+        assert_eq!(
+            staggered.notify_at(note("1.02"), t1 + Duration::from_secs(2)),
+            Delivery::Queued,
+            "a later tighter tier still fires on its own cooldown"
+        );
+        assert_eq!(
+            staggered.notify_at(note("1.04"), t1 + Duration::from_secs(5)),
+            Delivery::Deduplicated,
+            "1.04 expiring does not release it while 1.02 is still cooling"
+        );
+        assert!(staggered.drain(Duration::from_secs(2)).await);
         Ok(())
     }
 }

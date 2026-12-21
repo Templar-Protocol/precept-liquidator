@@ -116,10 +116,19 @@ warn threshold that was crossed. Each tier is a different cooldown, so
 a 1.04 warning does not suppress a later 1.02 or 1.01 warning, and an
 approaching alert does not suppress `position_eligible` when the
 position later crosses `LIQ_HF_THRESHOLD`. A position that crosses
-several tiers in one tick raises only the tightest. A position that is
-already liquidatable raises only `position_eligible`. Every
-`LIQ_WARN_HF_THRESHOLD` value must sit strictly above
-`LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`.
+several tiers in one tick raises only the tightest. A recovery into a
+looser band does not raise that looser tier while a tighter one is
+still cooling. A position that is already liquidatable raises only
+`position_eligible`. Every `LIQ_WARN_HF_THRESHOLD` value must sit
+strictly above `LIQ_HF_THRESHOLD` and strictly below
+`SCAN_HF_THRESHOLD`, and at most 16 tiers are accepted. On Cloud Run,
+`gcloud` splits `--set-env-vars` and `--update-env-vars` on commas, so
+a list needs `--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"`
+or `--env-vars-file`. A forward upgrade from a build that stored
+unscoped `position_approaching` cooldown rows holds every tier for that
+account until those rows expire. Rolling back to such a build ignores
+`position_approaching:<tier>` rows and may emit one duplicate alert per
+active position.
 Setting `ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
 additionally suppresses both `position_eligible` and
 `position_approaching` when every liability is priced and total priced
@@ -189,7 +198,12 @@ second scheduled execution. Cloud Run retries a failed task by default
 pass finishes runs a full scan; cooldowns stored in Postgres keep it
 from repeating successful alerts still inside their window. Pass
 `--max-retries 0` if a late scan is unacceptable (this also disables
-retries after real scan failures).
+retries after real scan failures). A multi-tier
+`LIQ_WARN_HF_THRESHOLD` cannot go in the comma-separated
+`--set-env-vars` list below: `gcloud` would split `1.01,1.02,1.04`
+into three variables. Use
+`--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"` or
+`--env-vars-file`.
 
 ```bash
 gcloud run jobs deploy precept-liquidator-scan \

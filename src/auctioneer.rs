@@ -980,7 +980,8 @@ impl<'a> Auctioneer<'a> {
     /// eligible alert. A position that crosses several warning tiers in
     /// one observation raises only the tightest (lowest) crossed
     /// threshold, so a later tick that is still under that tier does not
-    /// fire a looser one.
+    /// fire a looser one. A recovery into a looser band is silent while
+    /// a tighter tier's cooldown is still active.
     ///
     /// [`AuctioneerConfig::alert_min_borrow_usd`], when positive, is
     /// applied after the position is built and before
@@ -3205,6 +3206,190 @@ mod tests {
             1,
             "remaining under 1.02 does not fire 1.04"
         );
+        Ok(())
+    }
+
+    /// A recovery from below a tighter tier into a looser band does not
+    /// raise the looser warning while the tighter tier is still cooling.
+    /// Recovering above every warning tier also stays silent.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_recovery_into_a_looser_band_does_not_raise_that_tier(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use crate::config::NetworkName;
+        use crate::harness::RecordingChannel;
+        use std::time::Duration;
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let account = synthetic_account(13);
+        let users = [tracked_user(&account)];
+        let mut warn = config(BTreeSet::new());
+        warn.liquidation_health_factor = 9_980_000;
+        warn.warn_health_factors = vec![10_100_000, 10_200_000, 10_400_000];
+
+        let log = Arc::new(RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&log)),
+            Duration::from_hours(24),
+        ));
+        let auctioneer = Auctioneer::new(&client, &store, warn, None).with_alerts(
+            Arc::clone(&notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+
+        // HF 1.0094707: fire 1.01.
+        script_snapshot_with_positions(&rpc, &account, &[(0, 100_000_000)], &[(2, 8_800_000)]);
+        auctioneer.decide(POOL, &users, tick).await.expect("1.01");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        let sent = log.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].cooldown_scope.as_deref(), Some("1.01"));
+
+        // HF 1.015239: recovered into the 1.02 band. The looser tier stays
+        // silent while 1.01 is cooling.
+        script_snapshot_with_positions(&rpc, &account, &[(0, 100_000_000)], &[(2, 8_750_000)]);
+        auctioneer
+            .decide(POOL, &users, tick)
+            .await
+            .expect("recovered to 1.02");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(
+            log.sent().len(),
+            1,
+            "recovery into 1.02 must not raise 1.02 while 1.01 is cooling: {:?}",
+            log.sent()
+        );
+
+        // HF 1.0575406: above every warning tier.
+        script_snapshot_with_positions(&rpc, &account, &[(0, 100_000_000)], &[(2, 8_400_000)]);
+        auctioneer
+            .decide(POOL, &users, tick)
+            .await
+            .expect("recovered above every tier");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(log.sent().len(), 1, "{:?}", log.sent());
+        Ok(())
+    }
+
+    /// Bouncing across a tier boundary does not raise the looser tier
+    /// while the tighter one is still cooling, and does not re-fire the
+    /// tighter tier on the way back down.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn bouncing_across_a_tier_boundary_does_not_raise_the_looser_tier(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        use crate::config::NetworkName;
+        use crate::harness::RecordingChannel;
+        use std::time::Duration;
+
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let account = synthetic_account(14);
+        let users = [tracked_user(&account)];
+        let mut warn = config(BTreeSet::new());
+        warn.liquidation_health_factor = 9_980_000;
+        warn.warn_health_factors = vec![10_100_000, 10_200_000, 10_400_000];
+
+        let log = Arc::new(RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&log)),
+            Duration::from_hours(24),
+        ));
+        let auctioneer = Auctioneer::new(&client, &store, warn, None).with_alerts(
+            Arc::clone(&notifier),
+            NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+
+        // HF 1.015239: fire 1.02.
+        script_snapshot_with_positions(&rpc, &account, &[(0, 100_000_000)], &[(2, 8_750_000)]);
+        auctioneer.decide(POOL, &users, tick).await.expect("1.02");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(log.sent()[0].cooldown_scope.as_deref(), Some("1.02"));
+
+        // HF 1.0329468: bounced into the 1.04 band.
+        script_snapshot_with_positions(&rpc, &account, &[(0, 100_000_000)], &[(2, 8_600_000)]);
+        auctioneer
+            .decide(POOL, &users, tick)
+            .await
+            .expect("bounce to 1.04");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(
+            log.sent().len(),
+            1,
+            "a bounce into 1.04 must not raise 1.04 while 1.02 is cooling: {:?}",
+            log.sent()
+        );
+
+        // Back under 1.02: the tighter tier's own cooldown holds.
+        script_snapshot_with_positions(&rpc, &account, &[(0, 100_000_000)], &[(2, 8_750_000)]);
+        auctioneer
+            .decide(POOL, &users, tick)
+            .await
+            .expect("back under 1.02");
+        assert!(notifier.drain(Duration::from_secs(2)).await);
+        assert_eq!(log.sent().len(), 1, "{:?}", log.sent());
+        Ok(())
+    }
+
+    /// A dropped approaching alert keeps its `cooldown_scope` through
+    /// `pending_alerts`, so the retry is still the same warning tier.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_dropped_approaching_alert_retry_keeps_its_cooldown_scope(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let tick = harness::fixture_tick();
+        let account = synthetic_account(15);
+        let (hold, notifier) = Hold::saturated();
+        let mut warn = config(BTreeSet::new());
+        warn.liquidation_health_factor = 9_980_000;
+        warn.warn_health_factors = vec![10_100_000, 10_200_000, 10_400_000];
+        let auctioneer = Auctioneer::new(&client, &store, warn, None).with_alerts(
+            Arc::clone(&notifier),
+            crate::config::NetworkName::Mainnet.passphrase(),
+            BTreeMap::new(),
+        );
+
+        script_snapshot_with_positions(&rpc, &account, &[(0, 100_000_000)], &[(2, 8_750_000)]);
+        auctioneer
+            .decide(POOL, &[tracked_user(&account)], tick)
+            .await
+            .expect("decide");
+        assert!(
+            auctioneer.has_pending_alerts(),
+            "the dropped approaching alert must queue"
+        );
+        let pending = auctioneer
+            .pending_alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .next()
+            .cloned()
+            .expect("pending");
+        assert_eq!(pending.kind, NotificationKind::PositionApproaching);
+        assert_eq!(pending.cooldown_scope.as_deref(), Some("1.02"));
+
+        hold.release();
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        auctioneer.retry_dropped_alerts();
+        assert!(notifier.drain(std::time::Duration::from_secs(2)).await);
+        let sent = hold.sent();
+        let alerts: Vec<_> = sent
+            .iter()
+            .filter(|note| note.kind == NotificationKind::PositionApproaching)
+            .collect();
+        assert_eq!(alerts.len(), 1, "{sent:?}");
+        assert_eq!(alerts[0].cooldown_scope.as_deref(), Some("1.02"));
         Ok(())
     }
 

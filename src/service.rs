@@ -10292,6 +10292,111 @@ mod tests {
         Ok(())
     }
 
+    /// `alert_tracked`, the scan-once alert pass, raises one warning per
+    /// crossed tier as a position deteriorates, and does not raise a
+    /// looser tier when that position later recovers into its band.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn scan_once_alerts_each_warning_tier_and_holds_a_recovery(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let tick = harness::fixture_tick();
+        let account = synthetic_account(16);
+        store
+            .upsert_user(&tracked_user(&account, tick.sequence))
+            .await
+            .expect("seed user");
+
+        let rpc = ScriptedRpc::start().await;
+        let script_pass = |liability: i128| {
+            rpc.expect("getLatestLedger", scan_latest(tick.sequence));
+            let positions =
+                harness::positions_entry_xdr(&account, &[(0, 100_000_000)], &[(2, liability)]);
+            script_snapshot_positions(&rpc, &[(&account, positions.clone())]);
+            script_snapshot_positions(&rpc, &[(&account, positions)]);
+        };
+
+        let client = RpcClient::new(&rpc.url(), None).expect("client");
+        let pool = pool_config(harness::POOL, "C", &[], &[]);
+        let mut config = filler_service_config(vec![pool.clone()], true, 0);
+        config.alert_only = true;
+        config.warn_health_factors = vec![10_100_000, 10_200_000, 10_400_000];
+        let signing = SigningContext::from_config(
+            &config,
+            SigningKeys {
+                filler: None,
+                auctioneer: None,
+            },
+        )
+        .expect("signing");
+        let (instruments, recording) = recording_instruments();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+
+        // HF 1.0329468: 1.04 band.
+        script_pass(8_600_000);
+        alert_tracked(
+            &config,
+            &client,
+            &store,
+            &signing,
+            &instruments,
+            &shutdown,
+            &pool,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("1.04 pass");
+        assert!(instruments.notifier.drain(DRAIN_BUDGET).await);
+        let sent = recording.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].kind, NotificationKind::PositionApproaching);
+        assert_eq!(sent[0].cooldown_scope.as_deref(), Some("1.04"));
+
+        // HF 1.0094707: 1.01 band. The earlier 1.04 warning does not
+        // suppress it.
+        script_pass(8_800_000);
+        alert_tracked(
+            &config,
+            &client,
+            &store,
+            &signing,
+            &instruments,
+            &shutdown,
+            &pool,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("1.01 pass");
+        assert!(instruments.notifier.drain(DRAIN_BUDGET).await);
+        let sent = recording.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1].cooldown_scope.as_deref(), Some("1.01"));
+
+        // HF 1.015239: recovered into the 1.02 band. The looser tier
+        // stays silent while 1.01 is cooling.
+        script_pass(8_750_000);
+        alert_tracked(
+            &config,
+            &client,
+            &store,
+            &signing,
+            &instruments,
+            &shutdown,
+            &pool,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("recovery pass");
+        assert!(instruments.notifier.drain(DRAIN_BUDGET).await);
+        assert_eq!(
+            recording.sent().len(),
+            2,
+            "scan-once must not raise 1.02 while 1.01 is cooling: {:?}",
+            recording.sent()
+        );
+        Ok(())
+    }
+
     /// Two sessions cannot both hold the scan-once lock. The second run
     /// exits rather than alerting over the first.
     #[sqlx::test(migrations = "./migrations")]

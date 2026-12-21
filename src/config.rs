@@ -150,10 +150,16 @@ impl<'de> serde::Deserialize<'de> for Decimal7 {
 /// A single value (`1.01`) is the historical spelling and keeps working
 /// unchanged. A comma-separated list (`1.01,1.02,1.04`) is the tiered
 /// one. Values are stored sorted ascending, in 7-decimal fixed point.
-/// Duplicates, empty entries, and anything [`Decimal7`] refuses —
-/// including a non-finite spelling — are a startup error.
+/// Duplicates, empty entries, more than [`MAX_WARN_TIERS`] values, and
+/// anything [`Decimal7`] refuses — including a non-finite spelling — are
+/// a startup error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarnThresholds(Vec<Decimal7>);
+
+/// The most approaching-warning tiers one process will accept. A longer
+/// list is almost always a typo, and each tier is its own persisted
+/// cooldown row per account.
+pub const MAX_WARN_TIERS: usize = 16;
 
 impl WarnThresholds {
     /// The thresholds in 7-decimal fixed point, sorted ascending.
@@ -190,9 +196,28 @@ impl std::str::FromStr for WarnThresholds {
             }
             values.push(parsed);
         }
+        if values.len() > MAX_WARN_TIERS {
+            return Err(format!(
+                "LIQ_WARN_HF_THRESHOLD lists {} tiers; at most {MAX_WARN_TIERS} are accepted",
+                values.len()
+            ));
+        }
         values.sort();
         Ok(Self(values))
     }
+}
+
+/// `value` as a 7-decimal health factor, trailing zeros trimmed, for a
+/// startup error that names the tier that failed a band check.
+fn render_decimal7(value: Decimal7) -> String {
+    let scaled = value.get();
+    let whole = scaled / 10_000_000;
+    let fraction = scaled % 10_000_000;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let digits = format!("{fraction:07}");
+    format!("{whole}.{}", digits.trim_end_matches('0'))
 }
 
 /// Whether `text` is a spelling [`Decimal7`] can even consider. Non-finite
@@ -482,21 +507,21 @@ fn check_health_bands(args: &Args) -> Result<(), LiquidatorError> {
     }
     for threshold in args.liq_warn_hf_threshold.0.iter().copied() {
         if threshold <= args.liq_hf_threshold {
-            return Err(LiquidatorError::Config(
-                "LIQ_WARN_HF_THRESHOLD is at or below LIQ_HF_THRESHOLD: the approaching \
+            return Err(LiquidatorError::Config(format!(
+                "LIQ_WARN_HF_THRESHOLD {} is at or below LIQ_HF_THRESHOLD: the approaching \
                  band is the health factors strictly above the liquidation threshold \
                  and at or below the warn threshold, so a warn threshold at or below \
-                 the liquidation threshold names an empty band"
-                    .to_string(),
-            ));
+                 the liquidation threshold names an empty band",
+                render_decimal7(threshold)
+            )));
         }
         if threshold >= args.scan_hf_threshold {
-            return Err(LiquidatorError::Config(
-                "LIQ_WARN_HF_THRESHOLD is at or above SCAN_HF_THRESHOLD: the full scan \
+            return Err(LiquidatorError::Config(format!(
+                "LIQ_WARN_HF_THRESHOLD {} is at or above SCAN_HF_THRESHOLD: the full scan \
                  only flags borrowers strictly below SCAN_HF_THRESHOLD, so a warn \
-                 threshold at or above it names borrowers nothing ever flags"
-                    .to_string(),
-            ));
+                 threshold at or above it names borrowers nothing ever flags",
+                render_decimal7(threshold)
+            )));
         }
     }
     Ok(())
@@ -2755,6 +2780,9 @@ supported_lot = ["*"]
             "NaN",
             "-inf",
             "1.01,inf",
+            "-1.01",
+            "1e-2",
+            "1.01000001",
         ] {
             let error = try_parse(&["liquidator", &format!("--liq-warn-hf-threshold={refused}")])
                 .expect_err(refused);
@@ -2768,6 +2796,29 @@ supported_lot = ["*"]
                 "startup must refuse `{refused}`, got {text}"
             );
         }
+
+        let zero = parse(&[
+            "liquidator",
+            "--network",
+            "testnet",
+            "--rpc-url",
+            "http://rpc",
+            "--pools-toml",
+            POOLS,
+            "--liq-warn-hf-threshold",
+            "0",
+        ]);
+        let error = zero
+            .service_with_secrets(Some(DB.to_string()), None, None)
+            .expect_err("zero is refused");
+        assert!(
+            error.to_string().contains("LIQ_WARN_HF_THRESHOLD"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("LIQ_WARN_HF_THRESHOLD 0"),
+            "the refusal names the zero tier: {error}"
+        );
     }
 
     /// A warning tier at or below `LIQ_HF_THRESHOLD`, or at or above
@@ -2795,6 +2846,10 @@ supported_lot = ["*"]
             error.to_string().contains("LIQ_WARN_HF_THRESHOLD"),
             "{error}"
         );
+        assert!(
+            error.to_string().contains("0.998"),
+            "the refusal names the offending tier: {error}"
+        );
 
         let above_scan = parse(&[
             "liquidator",
@@ -2813,6 +2868,27 @@ supported_lot = ["*"]
             .service_with_secrets(Some(DB.to_string()), None, None)
             .expect_err("a tier at the scan threshold is refused");
         assert!(error.to_string().contains("SCAN_HF_THRESHOLD"), "{error}");
+        assert!(
+            error.to_string().contains("1.2"),
+            "the refusal names the offending tier: {error}"
+        );
+    }
+
+    /// More than [`MAX_WARN_TIERS`] warning thresholds is a startup error.
+    #[test]
+    fn warn_thresholds_refuse_more_than_the_tier_cap() {
+        assert_clean_environment();
+        let listed = (1..=MAX_WARN_TIERS + 1)
+            .map(|index| format!("1.{index:02}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let error = try_parse(&["liquidator", &format!("--liq-warn-hf-threshold={listed}")])
+            .expect_err("seventeen tiers");
+        assert!(
+            error.to_string().contains("at most")
+                || error.to_string().contains("LIQ_WARN_HF_THRESHOLD"),
+            "{error}"
+        );
     }
 
     /// The auctioneer's key is environment-only, like every other secret: a

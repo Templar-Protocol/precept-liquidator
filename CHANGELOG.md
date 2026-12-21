@@ -21,9 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LIQ_WARN_HF_THRESHOLD` accepts a comma-separated list of approaching
   warning health factors (`1.01,1.02,1.04`) as well as the historical
   single value. Each tier has its own persisted cooldown, a drop across
-  several tiers in one tick raises only the tightest, and the
-  notification names the threshold that was crossed. A single
-  `LIQ_WARN_HF_THRESHOLD=1.01` keeps working unchanged.
+  several tiers in one tick raises only the tightest, a recovery into a
+  looser band stays silent while a tighter tier is still cooling, and
+  the notification names the threshold that was crossed. A single
+  `LIQ_WARN_HF_THRESHOLD=1.01` keeps working unchanged. At most 16
+  tiers are accepted.
 - `SWAP_ENABLED` (default false) sells seized collateral for the pool's
   bid asset after the unwind, through Precept's swaps API
   (`POST /v1/swaps/stellar/quote`). The returned operation is checked
