@@ -255,11 +255,14 @@ gcloud run jobs update precept-liquidator-scan \
   --update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"
 ```
 
-or put the pair in an `--env-vars-file`. A forward upgrade from a build
-that stored unscoped `position_approaching` cooldown rows holds every
-tier for that account until those rows expire. Rolling back to such a
-build ignores `position_approaching:<tier>` rows and may emit one
-duplicate alert per active position.
+or put the job's complete environment, including the tier value, in an
+`--env-vars-file`. That flag replaces every existing environment
+variable, so a file that holds only `LIQ_WARN_HF_THRESHOLD` would drop
+`NETWORK`, `RPC_URL`, `RUN_MODE` and the rest. A forward upgrade from
+a build that stored unscoped `position_approaching` cooldown rows
+holds every tier for that account until those rows expire. Rolling
+back to such a build ignores `position_approaching:<tier>` rows and
+may emit one duplicate alert per active position.
 
 ## 5. Arm it
 

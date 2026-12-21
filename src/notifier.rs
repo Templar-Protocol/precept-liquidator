@@ -18,8 +18,10 @@
 //! tighter tier that is still cooling does suppress a looser one, so a
 //! recovery bounce does not raise a warning the drop already passed. A
 //! configured store persists a successful delivery so the cooldown holds
-//! across process runs. The existing `kind` text column holds the scoped
-//! label (`position_approaching:1.04`); no migration is required.
+//! across process runs. The existing `kind` text column holds the
+//! destination-prefixed scoped label
+//! (`telegram:<chat>:position_approaching:1.04`); no migration is
+//! required.
 //!
 //! Spec §8: "Notifier and metrics failures never affect trading" —
 //! [`Notifier::notify`] therefore returns no `Result`, **and does not
@@ -130,8 +132,10 @@ pub enum NotificationKind {
     /// [`Self::PositionEligible`], so the two cooldowns are independent:
     /// an approaching alert does not suppress the liquidatable one when
     /// the position crosses the liquidation threshold. Each warning
-    /// threshold is a further cooldown scope on this kind, so one tier
-    /// does not suppress another.
+    /// threshold is a further cooldown scope on this kind, so a looser
+    /// tier does not suppress a later tighter one. A still-cooling
+    /// tighter tier does suppress looser tiers for the same pool and
+    /// account.
     PositionApproaching,
     /// Seized collateral was not swapped. The route was missing, the quote
     /// was worse than the oracle allows, or the wallet does not yet hold
@@ -381,15 +385,18 @@ pub struct Notification {
     /// Extra cooldown discriminator. `None` for every kind except
     /// [`NotificationKind::PositionApproaching`], where it is the crossed
     /// warning threshold rendered at 7 decimals (`1.04`). Part of the
-    /// dedup key, so one warning tier does not suppress another.
+    /// dedup key, so a looser tier does not suppress a later tighter
+    /// one. A still-cooling tighter tier does suppress looser tiers for
+    /// the same pool and account.
     pub cooldown_scope: Option<String>,
 }
 
 impl Notification {
     /// The label this notification is persisted and restored under,
-    /// without the channel destination prefix. Approaching alerts append
-    /// [`Self::cooldown_scope`] so each warning tier is its own row in
-    /// `notification_cooldowns.kind`.
+    /// without the channel destination prefix. The stored
+    /// `notification_cooldowns.kind` is `<destination>:` plus this
+    /// label. Approaching alerts append [`Self::cooldown_scope`] so
+    /// each warning tier is its own row.
     #[must_use]
     pub fn cooldown_label(&self) -> String {
         match self.cooldown_scope.as_deref() {
@@ -1691,7 +1698,10 @@ mod tests {
         );
         assert!(notifier.drain(Duration::from_secs(2)).await);
 
-        let restored = Notifier::new(Box::new(Arc::new(RecordingChannel::new(false))), cooldown);
+        let restored = Notifier::new(
+            Box::new(Arc::new(RecordingChannel::new(false))),
+            Duration::from_hours(1),
+        );
         restored.restore_cooldowns(&store).await.expect("restore");
         assert_eq!(
             restored.notify(note("1.02")),

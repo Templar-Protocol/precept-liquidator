@@ -185,7 +185,7 @@ which waits for the ledger the bid is gone) or `earliest-profitable`
 | `FULL_SCAN_LEDGERS` | `1200` | How often the full scan reports the least healthy borrowers, in ledgers. At least 1. |
 | `SCAN_HF_THRESHOLD` | `1.2` | The health factor the full scan reports below (strictly). Must sit strictly above `LIQ_HF_THRESHOLD` (see below). |
 | `LIQ_HF_THRESHOLD` | `0.998` | The health factor at or below which a borrower is liquidatable. Below the contract's own strict threshold of `1.0` on purpose, to absorb rounding and the interest accrued between planning and execution. |
-| `LIQ_WARN_HF_THRESHOLD` | `1.01` | The health factor, or comma-separated health factors, at or below which a borrower who is not yet liquidatable raises `position_approaching`. A single value (`1.01`) is the historical spelling. A list (`1.01,1.02,1.04`) is the tiered one: each threshold is its own warning with its own cooldown, and a position that crosses several in one tick raises only the tightest. Every value is strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`. At most 16 tiers. Invalid, non-finite, empty, duplicate, negative, zero, scientific-notation, or over-precise values are refused at startup. On Cloud Run, `gcloud` splits `--set-env-vars` and `--update-env-vars` on commas, so a list needs a custom delimiter (`--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"`) or `--env-vars-file`. |
+| `LIQ_WARN_HF_THRESHOLD` | `1.01` | The health factor, or comma-separated health factors, at or below which a borrower who is not yet liquidatable raises `position_approaching`. A single value (`1.01`) is the historical spelling. A list (`1.01,1.02,1.04`) is the tiered one: each threshold is its own warning with its own cooldown, and a position that crosses several in one tick raises only the tightest. Every value is strictly above `LIQ_HF_THRESHOLD` and strictly below `SCAN_HF_THRESHOLD`. At most 16 tiers. Invalid, non-finite, empty, duplicate, negative, zero, scientific-notation, or over-precise values are refused at startup. On Cloud Run, `gcloud` splits `--set-env-vars` and `--update-env-vars` on commas, so a list needs a custom delimiter (`--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"`). `--env-vars-file` is the other spelling, and that file must hold the job's complete environment plus the tier value, because the flag replaces every existing environment variable. |
 | `ALERT_MIN_BORROW_USD` | `0` | USD floor for `position_eligible` and `position_approaching` alerts. `0` alerts every position in the health-factor band. A positive value is scaled by `10^oracle_decimals` and suppresses the alert when every liability is priced and the integer sum of priced debt is at or under that floor. The oracle's unit is treated as USD. A negative or non-finite value is refused. An unpriced liability, or an overflow, does not suppress the alert. |
 | `SEED_URL` | `https://api.precept.templarfi.org` | The analytics API the tracker seeds its initial tracked-user set from — Precept's public one by default, which lists mainnet markets only, refreshed hourly. An empty value disables it, leaving `SEED_FILE` and any pool's `seed_file` (if set) as the seed sources. |
 | `SEED_HF_MAX` | `10` | Only accounts at or below this health factor are seeded. |
@@ -211,15 +211,15 @@ crosses several tiers in one observation raises only the tightest
 tier does not fire a looser one. A recovery into a looser band is also
 silent while a tighter tier's cooldown is still active, including after
 a restart that restored that tighter row. Each tier is persisted as its
-own `notification_cooldowns.kind` (`position_approaching:1.04`), so a
-1.04 warning does not suppress a later 1.02 or 1.01 warning on the way
-down, and none of them suppress `position_eligible`. The existing
-`kind` text column already holds those labels; no migration is
-required. A forward upgrade from a build that stored unscoped
-`position_approaching` rows holds every tier for that account until
-those rows expire. Rolling back to such a build ignores
-`position_approaching:<tier>` rows and may emit one duplicate alert per
-active position.
+own `notification_cooldowns.kind`, destination prefix included
+(`telegram:<chat>:position_approaching:1.04`), so a 1.04 warning does
+not suppress a later 1.02 or 1.01 warning on the way down, and none of
+them suppress `position_eligible`. The existing `kind` text column
+already holds those labels; no migration is required. A forward
+upgrade from a build that stored unscoped `position_approaching` rows
+holds every tier for that account until those rows expire. Rolling
+back to such a build ignores `position_approaching:<tier>` rows and
+may emit one duplicate alert per active position.
 
 `ALERT_MIN_BORROW_USD` filters those two alerts and nothing else. `0`,
 the default, sends both for every position in the bands above. A

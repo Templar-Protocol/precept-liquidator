@@ -123,12 +123,14 @@ still cooling. A position that is already liquidatable raises only
 strictly above `LIQ_HF_THRESHOLD` and strictly below
 `SCAN_HF_THRESHOLD`, and at most 16 tiers are accepted. On Cloud Run,
 `gcloud` splits `--set-env-vars` and `--update-env-vars` on commas, so
-a list needs `--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"`
-or `--env-vars-file`. A forward upgrade from a build that stored
-unscoped `position_approaching` cooldown rows holds every tier for that
-account until those rows expire. Rolling back to such a build ignores
-`position_approaching:<tier>` rows and may emit one duplicate alert per
-active position.
+a list needs `--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"`.
+`--env-vars-file` is the other spelling, and that file must hold the
+job's complete environment plus the tier value, because the flag
+replaces every existing environment variable. A forward upgrade from a
+build that stored unscoped `position_approaching` cooldown rows holds
+every tier for that account until those rows expire. Rolling back to
+such a build ignores `position_approaching:<tier>` rows and may emit
+one duplicate alert per active position.
 Setting `ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
 additionally suppresses both `position_eligible` and
 `position_approaching` when every liability is priced and total priced
@@ -202,8 +204,10 @@ retries after real scan failures). A multi-tier
 `LIQ_WARN_HF_THRESHOLD` cannot go in the comma-separated
 `--set-env-vars` list below: `gcloud` would split `1.01,1.02,1.04`
 into three variables. Use
-`--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"` or
-`--env-vars-file`.
+`--update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"`.
+`--env-vars-file` replaces every existing environment variable, so
+that file must hold the job's complete environment plus the tier
+value.
 
 ```bash
 gcloud run jobs deploy precept-liquidator-scan \
