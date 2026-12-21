@@ -169,7 +169,7 @@ impl<'a> Tracker<'a> {
             } => {
                 // Only the ledger entry tells us whether an auction is still open.
                 let reader = PoolReader::new(self.rpc, pool);
-                match reader.auction(user, *auction_type).await? {
+                match reader.auction_at_least(user, *auction_type, ledger).await? {
                     Some((at, remaining)) => {
                         self.store
                             .upsert_auction(&TrackedAuction {
@@ -1165,10 +1165,6 @@ mod tests {
             "the ledger it was read at"
         );
 
-        rpc.expect(
-            "getLedgerEntries",
-            json!({"latestLedger": 64_271_340, "entries": []}),
-        );
         let full_fill = PoolEvent::FillAuction {
             auction_type: kind,
             user: USER_ONE.to_string(),
@@ -1176,6 +1172,31 @@ mod tests {
             fill_percent: 100,
             filled: AuctionData::default(),
         };
+        for entries in [
+            json!([entry(&key, &auction_entry_xdr(200, 400, 64_271_300))]),
+            json!([]),
+        ] {
+            rpc.expect(
+                "getLedgerEntries",
+                json!({"latestLedger": 64_271_339, "entries": entries}),
+            );
+            assert!(matches!(
+                tracker.apply(POOL, 64_271_340, &full_fill).await,
+                Err(TrackerError::Chain(ChainError::LedgerMoved { .. }))
+            ));
+            assert_eq!(
+                store
+                    .auction(POOL, USER_ONE, kind)
+                    .await
+                    .expect("read")
+                    .as_ref(),
+                Some(&reduced)
+            );
+        }
+        rpc.expect(
+            "getLedgerEntries",
+            json!({"latestLedger": 64_271_341, "entries": []}),
+        );
         tracker
             .apply(POOL, 64_271_340, &full_fill)
             .await
