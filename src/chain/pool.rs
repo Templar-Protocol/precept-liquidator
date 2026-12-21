@@ -432,8 +432,24 @@ impl<'a> PoolReader<'a> {
         user: &str,
         auction_type: AuctionType,
     ) -> Result<Option<(u32, AuctionData)>, ChainError> {
+        self.auction_at_least(user, auction_type, 0).await
+    }
+
+    /// A lagging read cannot establish either presence or absence after a fill.
+    pub(crate) async fn auction_at_least(
+        &self,
+        user: &str,
+        auction_type: AuctionType,
+        ledger: u32,
+    ) -> Result<Option<(u32, AuctionData)>, ChainError> {
         let key = keys::auction(self.pool, user, auction_type)?;
         let entries = self.rpc.ledger_entries(std::slice::from_ref(&key)).await?;
+        if entries.latest_ledger < ledger {
+            return Err(ChainError::LedgerMoved {
+                first: ledger,
+                second: entries.latest_ledger,
+            });
+        }
         match entries.get(&key)? {
             Some(entry) => Ok(Some((entries.latest_ledger, decode::auction(&entry.data)?))),
             None => Ok(None),
