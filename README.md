@@ -130,7 +130,10 @@ replaces every existing environment variable. A forward upgrade from a
 build that stored unscoped `position_approaching` cooldown rows holds
 every tier for that account until those rows expire. Rolling back to
 such a build ignores `position_approaching:<tier>` rows and may emit
-one duplicate alert per active position.
+one duplicate alert per active position. Before starting the older
+build, set `LIQ_WARN_HF_THRESHOLD` to one value that build accepts,
+such as `1.01`. The older build rejects a comma-separated list at
+startup.
 Setting `ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
 additionally suppresses both `position_eligible` and
 `position_approaching` when every liability is priced and total priced

@@ -1611,6 +1611,32 @@ mod tests {
         );
         assert!(notifier.drain(Duration::from_secs(2)).await);
 
+        let kinds: Vec<String> = store
+            .notification_cooldowns()
+            .await
+            .expect("cooldowns")
+            .into_iter()
+            .map(|row| row.kind)
+            .collect();
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| kind == "recording:position_approaching:1.04"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| kind == "recording:position_approaching:1.02"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| kind == "recording:position_approaching:1.01"),
+            "{kinds:?}"
+        );
+
         let restored = Notifier::new(
             Box::new(Arc::new(RecordingChannel::new(false))),
             Duration::from_hours(24),

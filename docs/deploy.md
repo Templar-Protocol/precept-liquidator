@@ -262,7 +262,10 @@ variable, so a file that holds only `LIQ_WARN_HF_THRESHOLD` would drop
 a build that stored unscoped `position_approaching` cooldown rows
 holds every tier for that account until those rows expire. Rolling
 back to such a build ignores `position_approaching:<tier>` rows and
-may emit one duplicate alert per active position.
+may emit one duplicate alert per active position. Before starting the
+older build, set `LIQ_WARN_HF_THRESHOLD` to one value that build
+accepts, such as `1.01`. The older build rejects a comma-separated
+list at startup.
 
 ## 5. Arm it
 

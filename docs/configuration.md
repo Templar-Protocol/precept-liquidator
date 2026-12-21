@@ -219,7 +219,10 @@ already holds those labels; no migration is required. A forward
 upgrade from a build that stored unscoped `position_approaching` rows
 holds every tier for that account until those rows expire. Rolling
 back to such a build ignores `position_approaching:<tier>` rows and
-may emit one duplicate alert per active position.
+may emit one duplicate alert per active position. Before starting the
+older build, set `LIQ_WARN_HF_THRESHOLD` to one value that build
+accepts, such as `1.01`. The older build rejects a comma-separated
+list at startup.
 
 `ALERT_MIN_BORROW_USD` filters those two alerts and nothing else. `0`,
 the default, sends both for every position in the bands above. A
