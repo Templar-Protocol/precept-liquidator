@@ -988,6 +988,7 @@ impl SwapEngine {
             pool: pool.to_string(),
             account: Some(asset.to_string()),
             message,
+            cooldown_scope: None,
         });
     }
 }

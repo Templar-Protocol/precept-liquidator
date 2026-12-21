@@ -184,9 +184,12 @@ poller and tracker still run. A borrower whose health factor is at or
 below `LIQ_HF_THRESHOLD` raises `position_eligible` through the same
 Telegram notifier a normal run uses — one message per pool, account and
 kind, on `FAILURE_NOTIFICATION_COOLDOWN_HOURS` (24 by default). A
-borrower above that and at or below `LIQ_WARN_HF_THRESHOLD` (default
-`1.01`) raises `position_approaching` instead, on its own cooldown, so
-the liquidatable alert still fires when the position crosses. Setting
+borrower above that and at or below a `LIQ_WARN_HF_THRESHOLD` tier
+(default `1.01`, or a list such as `1.01,1.02,1.04`) raises
+`position_approaching` instead, on that tier's own cooldown, so
+the liquidatable alert still fires when the position crosses. A
+recovery into a looser band does not raise that looser tier while a
+tighter one is still cooling. Setting
 `ALERT_MIN_BORROW_USD` (default `0`) to a positive USD amount
 additionally suppresses both alerts when every liability is priced and
 total priced borrow is at or under that floor; unpriced liabilities and
@@ -241,6 +244,28 @@ with `RPC_API_KEY=RPC_API_KEY:latest` in `--set-secrets` (setting one
 without the other fails startup). Pin `<version>` to a release tag built
 with `scan-once` (post-`0.2.0`, see `CHANGELOG.md`) or your own built
 image tag — `:0.2.0` predates `scan-once`.
+
+`gcloud` splits `--set-env-vars` and `--update-env-vars` on commas, so a
+multi-tier `LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04` cannot sit in the
+comma-separated list above. Pass it with a custom delimiter:
+
+```bash
+gcloud run jobs update precept-liquidator-scan \
+  --region REGION \
+  --update-env-vars "^##^LIQ_WARN_HF_THRESHOLD=1.01,1.02,1.04"
+```
+
+or put the job's complete environment, including the tier value, in an
+`--env-vars-file`. That flag replaces every existing environment
+variable, so a file that holds only `LIQ_WARN_HF_THRESHOLD` would drop
+`NETWORK`, `RPC_URL`, `RUN_MODE` and the rest. A forward upgrade from
+a build that stored unscoped `position_approaching` cooldown rows
+holds every tier for that account until those rows expire. Rolling
+back to such a build ignores `position_approaching:<tier>` rows and
+may emit one duplicate alert per active position. Before starting the
+older build, set `LIQ_WARN_HF_THRESHOLD` to one value that build
+accepts, such as `1.01`. The older build rejects a comma-separated
+list at startup.
 
 ## 5. Arm it
 

@@ -284,7 +284,10 @@ pub struct NotificationCooldown {
     pub pool: String,
     /// The account, or empty when the notification names none.
     pub account: String,
-    /// [`crate::notifier::NotificationKind::as_str`].
+    /// The channel destination, then
+    /// [`crate::notifier::Notification::cooldown_label`]: the kind, and
+    /// for an approaching alert the crossed warning threshold. A
+    /// Telegram row looks like `telegram:<chat>:position_approaching:1.04`.
     pub kind: String,
     /// Unix seconds of the successful delivery.
     pub sent_at: i64,
