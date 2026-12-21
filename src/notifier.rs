@@ -569,19 +569,34 @@ fn approaching_held_by_tighter(
         return false;
     };
     let cooling = |at: &Instant| now.saturating_duration_since(*at) < cooldown;
-    recent.iter().any(|((pool, account, kind, other), at)| {
-        if pool != &notification.pool
-            || account != &notification.account
-            || *kind != NotificationKind::PositionApproaching
-            || !cooling(at)
-        {
-            return false;
-        }
-        match other.as_deref() {
-            None => true,
-            Some(other) => approaching_scope_threshold(other).is_some_and(|held| held < threshold),
-        }
-    })
+    // `Recent` is ordered by `(pool, account, kind, scope)`, so this
+    // range is only this account's approaching entries. Scanning the
+    // whole map would make a burst of alerts quadratic in the number of
+    // cooling keys.
+    let start = (
+        notification.pool.clone(),
+        notification.account.clone(),
+        NotificationKind::PositionApproaching,
+        None,
+    );
+    recent
+        .range(start..)
+        .take_while(|((pool, account, kind, _), _)| {
+            pool == &notification.pool
+                && account == &notification.account
+                && *kind == NotificationKind::PositionApproaching
+        })
+        .any(|((_, _, _, other), at)| {
+            if !cooling(at) {
+                return false;
+            }
+            match other.as_deref() {
+                None => true,
+                Some(other) => {
+                    approaching_scope_threshold(other).is_some_and(|held| held < threshold)
+                }
+            }
+        })
 }
 
 /// Locks `recent`. A poisoned lock is recovered rather than propagated, the
