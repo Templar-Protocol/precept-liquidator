@@ -72,9 +72,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use crate::censorship::{ConflictTracker, DEFAULT_CONFLICT_TTL_LEDGERS};
 use crate::chain::pool::{PoolReader, PoolSnapshot};
 use crate::chain::rpc::RpcClient;
-use crate::chain::tx::Priority;
+use crate::chain::tx::{Priority, DEFAULT_MAX_FEE_STROOPS};
 use crate::chain::xdr::{AuctionType, FillPercent, PoolStatus};
 use crate::chain::TxOutcome;
 use crate::config::PoolConfig;
@@ -106,6 +107,84 @@ const WHOLE_AUCTION: u32 = 100;
 /// it is racing a deletion, not just another filler, so it is worth a
 /// warning.
 const STALE_AUCTION_BLOCKS: u32 = 500;
+
+/// First ledger of the critical Dutch-auction fill window (block 190–205)
+/// where replanning runs on every ledger and fill submissions tighten their
+/// ledger validity window to 1 ledger so expiries escalate immediately and
+/// single-ledger censorship gaps are captured.
+pub const CRITICAL_WINDOW_START: u32 = 190;
+
+/// End of the critical tight-cadence window (inclusive).
+pub const CRITICAL_WINDOW_END: u32 = 205;
+
+/// Tight validity/poll horizon (in ledgers) used inside the critical window
+/// or whenever a fill is under fee escalation.
+pub const CRITICAL_POLL_LEDGERS: u32 = 1;
+
+/// Bounded fee-escalation policy for fills facing `TxOutcome::Expired` or
+/// observed Soroban `footprint.read_write` censorship locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeeEscalationPolicy {
+    /// Baseline high-priority inclusion fee floor, stroops.
+    pub high_fee: u32,
+    /// Hard total-fee ceiling (stroops) guarding against surge-pricing griefing.
+    pub max_fee_stroops: i64,
+    /// Multiplier per consecutive expiry (`high_fee * factor^expiries`).
+    pub expiry_escalation_factor: u32,
+    /// Per-op inclusion-fee margin added above an observed conflicting bid.
+    pub conflict_outbid_margin: i64,
+    /// Ledgers an observed conflicting bid stays active.
+    pub conflict_ttl_ledgers: u32,
+}
+
+impl Default for FeeEscalationPolicy {
+    fn default() -> Self {
+        Self {
+            high_fee: 10_000,
+            max_fee_stroops: DEFAULT_MAX_FEE_STROOPS,
+            expiry_escalation_factor: 4,
+            conflict_outbid_margin: 100_000,
+            conflict_ttl_ledgers: DEFAULT_CONFLICT_TTL_LEDGERS,
+        }
+    }
+}
+
+impl FeeEscalationPolicy {
+    /// Resolves the effective [Priority] given the baseline priority,
+    /// consecutive `TxOutcome::Expired` count for this auction, and any
+    /// active conflicting per-op inclusion bid from [ConflictTracker].
+    ///
+    /// Escalated bids are strictly bounded by `max_fee_stroops`.
+    #[must_use]
+    pub fn resolve(
+        &self,
+        base: Priority,
+        consecutive_expiries: u32,
+        conflict_bid: Option<i64>,
+    ) -> Priority {
+        if consecutive_expiries == 0 && conflict_bid.is_none() {
+            return base;
+        }
+        let expiry_bid = if consecutive_expiries > 0 {
+            let factor = i64::from(self.expiry_escalation_factor.max(1));
+            let mut bid = i64::from(self.high_fee.max(100));
+            for _ in 0..consecutive_expiries {
+                bid = bid.saturating_mul(factor);
+                if bid >= self.max_fee_stroops {
+                    bid = self.max_fee_stroops;
+                    break;
+                }
+            }
+            bid
+        } else {
+            0
+        };
+        let conflict_outbid =
+            conflict_bid.map_or(0, |b| b.saturating_add(self.conflict_outbid_margin));
+        let escalated = expiry_bid.max(conflict_outbid).min(self.max_fee_stroops);
+        Priority::Escalated(escalated)
+    }
+}
 
 /// The longest an unwind pass that keeps making no progress is held off
 /// for, in ledgers. The backoff doubles from two, so this is reached on
@@ -326,6 +405,9 @@ pub struct FillerState {
     /// every other one to a terminal outcome before it takes the next —
     /// so a pool held on one is a pool held until the next run.
     unwind_after: BTreeMap<String, Option<u32>>,
+    /// Consecutive `TxOutcome::Expired` count per open `(pool, account)`
+    /// auction, driving bounded exponential inclusion-fee escalation.
+    consecutive_expiries: BTreeMap<(String, String), u32>,
 }
 
 /// One pool's open run of unwind passes that moved nothing.
@@ -352,6 +434,8 @@ impl FillerState {
     /// of it, since the account has no row left to version.
     fn closed(&mut self, pool: &str, account: &str) {
         self.forget(pool, account);
+        self.consecutive_expiries
+            .remove(&(pool.to_string(), account.to_string()));
         self.recorded_dry_run
             .retain(|recorded| recorded.pool != pool || recorded.account != account);
     }
@@ -396,6 +480,10 @@ impl FillerState {
         self.counted_skips
             .retain(|(recorded_pool, account, start_ledger, _reason)| {
                 kept(recorded_pool, account, *start_ledger)
+            });
+        self.consecutive_expiries
+            .retain(|(recorded_pool, account), _| {
+                recorded_pool != pool || open.contains_key(account.as_str())
             });
     }
 }
@@ -463,6 +551,12 @@ fn due(
     tick: LedgerTick,
     config: &FillerConfig,
 ) -> bool {
+    // Once an auction enters the critical block 190–205 window (or ages past
+    // it), plan on every ledger so fee escalation and single-ledger censorship
+    // gaps are never missed by a coarse replan interval.
+    if tick.sequence.saturating_sub(row.start_ledger) >= CRITICAL_WINDOW_START {
+        return true;
+    }
     let (Some(fill_ledger), Some(planned_at)) = (row.fill_ledger, planned_at) else {
         return true;
     };
@@ -534,6 +628,10 @@ pub struct Filler<'a> {
     /// Sells seized collateral after the unwind. `None` unless
     /// `SWAP_ENABLED=true`, so a run that never set it does not quote.
     swap: Option<SwapEngine>,
+    /// Bounded inclusion-fee escalation policy for expired or censored fills.
+    escalation: FeeEscalationPolicy,
+    /// Shared footprint-lock conflict bids observed by the censorship monitor.
+    conflicts: Option<Arc<ConflictTracker>>,
 }
 
 impl<'a> Filler<'a> {
@@ -565,6 +663,8 @@ impl<'a> Filler<'a> {
             notifier,
             metrics,
             swap: None,
+            escalation: FeeEscalationPolicy::default(),
+            conflicts: None,
         }
     }
 
@@ -573,6 +673,21 @@ impl<'a> Filler<'a> {
     #[must_use]
     pub fn with_swap(mut self, engine: SwapEngine) -> Self {
         self.swap = Some(engine);
+        self
+    }
+
+    /// Overrides the bounded fee-escalation policy for expired or censored fills.
+    #[must_use]
+    pub fn with_fee_escalation(mut self, policy: FeeEscalationPolicy) -> Self {
+        self.escalation = policy;
+        self
+    }
+
+    /// Attaches the shared [ConflictTracker] populated by the near-real-time
+    /// footprint-lock monitor so observed conflicting bids feed fee escalation.
+    #[must_use]
+    pub fn with_conflicts(mut self, conflicts: Arc<ConflictTracker>) -> Self {
+        self.conflicts = Some(conflicts);
         self
     }
 
@@ -1337,7 +1452,7 @@ impl<'a> Filler<'a> {
                 "this auction is old enough for anyone to delete; the fill races a deletion"
             );
         }
-        let priority = match self.priority(context, draft) {
+        let base_priority = match self.priority(context, draft) {
             Ok(priority) => priority,
             Err(error) => {
                 tracing::warn!(pool = %row.pool, account = %row.account, %error, "this fill's fee tier does not compute");
@@ -1350,6 +1465,8 @@ impl<'a> Filler<'a> {
                 return Ok(None);
             }
         };
+        let (priority, poll_ledgers) =
+            self.effective_fill_timing(row, start_ledger, base_priority, pass);
         let settlement = if self.config.dry_run {
             Settlement::DryRun
         } else {
@@ -1379,6 +1496,7 @@ impl<'a> Filler<'a> {
             draft: draft.clone(),
             priority,
             bid_asset: single_asset(&auction.bid),
+            poll_ledgers,
         };
         match self.executor.execute(&plan, settlement, queue).await {
             Ok(outcome) => Ok(Some(outcome)),
@@ -1418,6 +1536,45 @@ impl<'a> Filler<'a> {
                 Ok(None)
             }
         }
+    }
+
+    /// Combines baseline priority with bounded expiry/conflict escalation
+    /// and tightens the ledger validity window to 1 ledger inside the
+    /// critical block 190–205 window or while escalated.
+    fn effective_fill_timing(
+        &self,
+        row: &TrackedAuction,
+        start_ledger: u32,
+        base_priority: Priority,
+        pass: &Pass<'_>,
+    ) -> (Priority, Option<u32>) {
+        let key = (row.pool.clone(), row.account.clone());
+        let consecutive_expiries = pass
+            .state
+            .consecutive_expiries
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        let conflict_bid = self.conflicts.as_ref().and_then(|tracker| {
+            tracker.active_bid(
+                &row.pool,
+                &row.account,
+                pass.tick.sequence,
+                self.escalation.conflict_ttl_ledgers,
+            )
+        });
+        let priority = self
+            .escalation
+            .resolve(base_priority, consecutive_expiries, conflict_bid);
+        let auction_age = pass.tick.sequence.saturating_sub(start_ledger);
+        let in_critical_window =
+            (CRITICAL_WINDOW_START..=CRITICAL_WINDOW_END).contains(&auction_age);
+        let poll_ledgers = if in_critical_window || matches!(priority, Priority::Escalated(_)) {
+            Some(CRITICAL_POLL_LEDGERS)
+        } else {
+            None
+        };
+        (priority, poll_ledgers)
     }
 
     /// The fee tier: high for a fill worth paying to land first.
@@ -1483,6 +1640,9 @@ impl<'a> Filler<'a> {
         }
         match &recorded.submission {
             Some(TxOutcome::Succeeded { ledger, .. }) => {
+                pass.state
+                    .consecutive_expiries
+                    .remove(&(row.pool.clone(), row.account.clone()));
                 self.metrics.fill(Attempt::Succeeded);
                 self.metrics.profit(est_profit);
                 self.notifier.notify(Notification {
@@ -1505,10 +1665,40 @@ impl<'a> Filler<'a> {
                     cooldown_scope: None,
                 });
             }
-            // Expired is the fee-less half of the same fact: it provably
-            // never applied, so it is failed and there is no ledger to
-            // name it in.
-            Some(TxOutcome::Expired { .. }) => self.metrics.fill(Attempt::Failed),
+            // Expired means the fill missed its ledger bound without ever
+            // applying — the primary on-chain symptom of Soroban
+            // footprint-lock censorship or an underpriced inclusion bid.
+            // Increment consecutive expiries for bounded fee escalation,
+            // forget the cached plan so the next ledger re-attempts
+            // immediately, and raise a High-severity alert.
+            Some(TxOutcome::Expired {
+                hash,
+                window,
+                latest_ledger,
+            }) => {
+                let count = pass
+                    .state
+                    .consecutive_expiries
+                    .entry((row.pool.clone(), row.account.clone()))
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+                let expiries = *count;
+                pass.state.forget(&row.pool, &row.account);
+                self.metrics.fill(Attempt::Failed);
+                self.metrics.fill_expired(&row.pool);
+                self.notifier.notify(Notification {
+                    kind: NotificationKind::FillExpired,
+                    severity: Severity::High,
+                    pool: row.pool.clone(),
+                    account: Some(row.account.clone()),
+                    message: format!(
+                        "fill expired without inclusion (hash={hash}, window={}..{}, latest_ledger={latest_ledger}, consecutive_expiries={expiries})",
+                        window.min_ledger(),
+                        window.max_ledger(),
+                    ),
+                    cooldown_scope: None,
+                });
+            }
             Some(TxOutcome::Unknown { .. }) | None => {}
         }
         // The ledger an `Unknown` will land in is not known, which is
@@ -5034,11 +5224,14 @@ mod tests {
             !state.unwind_pending.contains(harness::POOL),
             "and it handed this key no position to unwind"
         );
-        assert!(
-            recorder.sent().is_empty(),
-            "an expired fill is counted, not announced: {:?}",
-            recorder.sent()
+        let delivered = recorder.sent();
+        assert_eq!(
+            delivered.len(),
+            1,
+            "expected only FillExpired: {delivered:?}"
         );
+        assert_eq!(delivered[0].kind, NotificationKind::FillExpired);
+        assert_eq!(delivered[0].severity, Severity::High);
         let fill = sqlx::query!("SELECT tx_hash FROM fills")
             .fetch_one(store.pool())
             .await?;
@@ -7245,6 +7438,169 @@ mod tests {
             "nothing was simulated and nothing was sent"
         );
         assert_eq!(rpc.remaining(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fee_escalation_policy_escalates_on_expiries_and_conflicts_within_cap() {
+        let policy = FeeEscalationPolicy {
+            high_fee: 10_000,
+            max_fee_stroops: 5_000_000_000, // 500 XLM cap
+            expiry_escalation_factor: 4,
+            conflict_outbid_margin: 100_000,
+            conflict_ttl_ledgers: 10,
+        };
+        assert_eq!(policy.resolve(Priority::Normal, 0, None), Priority::Normal);
+        assert_eq!(policy.resolve(Priority::High, 0, None), Priority::High);
+        assert_eq!(
+            policy.resolve(Priority::High, 1, None),
+            Priority::Escalated(40_000)
+        );
+        assert_eq!(
+            policy.resolve(Priority::High, 2, None),
+            Priority::Escalated(160_000)
+        );
+        // Conflicting bid beats small expiry step.
+        assert_eq!(
+            policy.resolve(Priority::High, 1, Some(3_450_000_000)),
+            Priority::Escalated(3_450_100_000)
+        );
+        // Strict griefing cap: huge conflicting bid or many expiries never exceed max_fee_stroops.
+        assert_eq!(
+            policy.resolve(Priority::High, 0, Some(99_000_000_000)),
+            Priority::Escalated(5_000_000_000)
+        );
+        assert_eq!(
+            policy.resolve(Priority::High, 30, None),
+            Priority::Escalated(5_000_000_000)
+        );
+    }
+
+    #[test]
+    fn critical_window_190_to_205_forces_per_ledger_replanning() {
+        let config = FillerConfig {
+            replan_ledgers: 25,
+            replan_near_ledgers: 2,
+            ..filler_config()
+        };
+        let row = TrackedAuction {
+            pool: harness::POOL.to_string(),
+            account: harness::USER_ONE.to_string(),
+            auction_type: AuctionType::UserLiquidation,
+            start_ledger: 1_000,
+            bid: BTreeMap::new(),
+            lot: BTreeMap::new(),
+            fill_ledger: Some(1_250),
+            percent: Some(FillPercent::try_from(100_u32).unwrap()),
+            updated_ledger: 1_000,
+        };
+        // At +189 (just planned at 1188, fill far away at 1250): not due.
+        assert!(!due(
+            &row,
+            Some(1_188),
+            LedgerTick {
+                sequence: 1_189,
+                close_time: 100
+            },
+            &config,
+        ));
+        // At +190..=+205: ALWAYS due on every ledger.
+        for age in CRITICAL_WINDOW_START..=CRITICAL_WINDOW_END {
+            assert!(
+                due(
+                    &row,
+                    Some(1_000 + age - 1),
+                    LedgerTick {
+                        sequence: 1_000 + age,
+                        close_time: 100
+                    },
+                    &config,
+                ),
+                "expected due at auction age +{age}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn expired_fill_emits_high_severity_alert_and_increments_expiries(
+        db: sqlx::PgPool,
+    ) -> sqlx::Result<()> {
+        let store = Store::from_pool(db);
+        let rpc = ScriptedRpc::start().await;
+        let client = RpcClient::new(&rpc.url(), None).unwrap();
+        let channel = Arc::new(harness::RecordingChannel::new(false));
+        let notifier = Arc::new(Notifier::new(
+            Box::new(Arc::clone(&channel)),
+            Duration::from_secs(60),
+        ));
+        let metrics = Arc::new(Metrics::new());
+        let pools = vec![pool_config()];
+        let executor = Executor::new(&store, None, true);
+        let inventory = Inventory::new(XLM.to_string(), 0);
+        let filler = Filler::new(
+            &client,
+            &store,
+            &pools,
+            filler_config(),
+            executor,
+            inventory,
+            Arc::clone(&notifier),
+            Arc::clone(&metrics),
+        );
+        let row = TrackedAuction {
+            pool: harness::POOL.to_string(),
+            account: harness::USER_ONE.to_string(),
+            auction_type: AuctionType::UserLiquidation,
+            start_ledger: 1_000,
+            bid: BTreeMap::new(),
+            lot: BTreeMap::new(),
+            fill_ledger: Some(1_195),
+            percent: Some(FillPercent::try_from(100_u32).unwrap()),
+            updated_ledger: 1_000,
+        };
+        let auction = AuctionData {
+            bid: BTreeMap::new(),
+            lot: BTreeMap::new(),
+            block: 1_000,
+        };
+        let window = LedgerWindow::try_new(1_195, 1_197).unwrap();
+        let recorded = FillRecorded {
+            fill_id: 1,
+            simulated: true,
+            dry_run: false,
+            submission: Some(TxOutcome::Expired {
+                hash: TxHash([0x11; 32]),
+                window,
+                latest_ledger: 1_197,
+            }),
+        };
+        let mut state = FillerState::default();
+        let mut pass = Pass {
+            tick: LedgerTick {
+                sequence: 1_197,
+                close_time: 100,
+            },
+            state: &mut state,
+            summary: TickSummary::default(),
+        };
+        assert!(!filler.note_recorded(&row, &auction, &recorded, 500, &mut pass));
+        notifier.drain(Duration::from_secs(2)).await;
+
+        assert_eq!(
+            pass.state
+                .consecutive_expiries
+                .get(&(harness::POOL.to_string(), harness::USER_ONE.to_string()))
+                .copied(),
+            Some(1)
+        );
+        let delivered = channel.sent();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].kind, NotificationKind::FillExpired);
+        assert_eq!(delivered[0].severity, Severity::High);
+        assert!(metrics.render().contains(&format!(
+            "fill_expiries_total{{pool=\"{}\"}} 1",
+            harness::POOL
+        )));
         Ok(())
     }
 }

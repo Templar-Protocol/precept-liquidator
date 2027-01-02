@@ -54,6 +54,9 @@ pub struct Submission {
     /// for none. What each role gets is spec §8's: [`CREATION_RETRIES`],
     /// [`FILL_RETRIES`], [`UNWIND_RETRIES`].
     pub retries: u32,
+    /// Optional per-submission override of `TxConfig::poll_ledgers` (e.g.
+    /// `Some(1)` in the critical auction block 190–205 window).
+    pub poll_ledgers: Option<u32>,
 }
 
 /// A submission paired with the channel its answer goes back on.
@@ -296,7 +299,11 @@ async fn attempt(
     policy: RetryPolicy,
 ) -> Result<TxOutcome, ChainError> {
     let prepared = submitter
-        .prepare(submission.operation.clone(), submission.priority)
+        .prepare_with_poll(
+            submission.operation.clone(),
+            submission.priority,
+            submission.poll_ledgers,
+        )
         .await?;
     tracing::info!(
         label = submission.label,
@@ -416,6 +423,7 @@ mod tests {
             priority: Priority::Normal,
             label: label.to_string(),
             retries: 0,
+            poll_ledgers: None,
         }
     }
 

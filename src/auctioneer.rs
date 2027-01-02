@@ -1539,6 +1539,7 @@ impl<'a> Auctioneer<'a> {
                 priority: Priority::Normal,
                 label,
                 retries: CREATION_RETRIES,
+                poll_ledgers: None,
             })
             .await?;
         let hash = outcome.hash().to_hex();

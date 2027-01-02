@@ -8,9 +8,10 @@
 use ed25519_dalek::{Signer as _, SigningKey};
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
-    AccountId, Asset, ContractIdPreimage, DecoratedSignature, Hash, HashIdPreimage,
-    HashIdPreimageContractId, MuxedAccount, PublicKey, Signature, SignatureHint, Transaction,
-    TransactionEnvelope, TransactionV1Envelope, Uint256, VecM, WriteXdr,
+    AccountId, Asset, ContractIdPreimage, DecoratedSignature, FeeBumpTransaction,
+    FeeBumpTransactionEnvelope, FeeBumpTransactionExt, FeeBumpTransactionInnerTx, Hash,
+    HashIdPreimage, HashIdPreimageContractId, MuxedAccount, PublicKey, Signature, SignatureHint,
+    Transaction, TransactionEnvelope, TransactionV1Envelope, Uint256, VecM, WriteXdr,
 };
 
 use crate::chain::xdr::encode::XDR_LIMITS;
@@ -123,6 +124,22 @@ impl Signer {
         MuxedAccount::Ed25519(Uint256(self.public))
     }
 
+    fn sign_hash(&self, hash: &[u8; 32]) -> Result<DecoratedSignature, ChainError> {
+        let signature = self.key.sign(hash);
+        let mut hint = [0_u8; 4];
+        hint.copy_from_slice(&self.public[28..32]);
+        Ok(DecoratedSignature {
+            hint: SignatureHint(hint),
+            signature: Signature(
+                signature
+                    .to_bytes()
+                    .to_vec()
+                    .try_into()
+                    .map_err(XdrError::Xdr)?,
+            ),
+        })
+    }
+
     /// Signs `tx` for `network` into a v1 envelope with one decorated
     /// signature. The hint is the last four bytes of the public key, which
     /// is how validators find the matching signer without trying each.
@@ -132,21 +149,33 @@ impl Signer {
         network: &Network,
     ) -> Result<TransactionEnvelope, ChainError> {
         let hash = tx.hash(network.id).map_err(XdrError::Xdr)?;
-        let signature = self.key.sign(&hash);
-        let mut hint = [0_u8; 4];
-        hint.copy_from_slice(&self.public[28..32]);
-        let decorated = DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(
-                signature
-                    .to_bytes()
-                    .to_vec()
-                    .try_into()
-                    .map_err(XdrError::Xdr)?,
-            ),
-        };
+        let decorated = self.sign_hash(&hash)?;
         Ok(TransactionEnvelope::Tx(TransactionV1Envelope {
             tx: tx.clone(),
+            signatures: VecM::try_from(vec![decorated]).map_err(XdrError::Xdr)?,
+        }))
+    }
+
+    /// Wraps a signed v1 `inner` envelope in a CAP-15 `FeeBumpTransaction`
+    /// carrying an `i64` total `fee` (stroops) and signs the outer envelope.
+    /// Needed whenever an escalated inclusion fee exceeds a plain
+    /// transaction's `u32::MAX` (~429.5 XLM) ceiling.
+    pub fn sign_fee_bump(
+        &self,
+        inner: TransactionV1Envelope,
+        fee: i64,
+        network: &Network,
+    ) -> Result<TransactionEnvelope, ChainError> {
+        let tx = FeeBumpTransaction {
+            fee_source: self.muxed(),
+            fee,
+            inner_tx: FeeBumpTransactionInnerTx::Tx(inner),
+            ext: FeeBumpTransactionExt::V0,
+        };
+        let hash = tx.hash(network.id).map_err(XdrError::Xdr)?;
+        let decorated = self.sign_hash(&hash)?;
+        Ok(TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+            tx,
             signatures: VecM::try_from(vec![decorated]).map_err(XdrError::Xdr)?,
         }))
     }
@@ -297,5 +326,49 @@ mod tests {
         assert_eq!(envelope.hash(network.id).unwrap(), hash);
         // A different network gives a different hash, so a testnet signature never lands on mainnet.
         assert_ne!(tx.hash(Network::mainnet().id).unwrap(), hash);
+    }
+
+    #[test]
+    fn fee_bump_supports_i64_fees_above_u32_max_and_verifies() {
+        let (secret, key) = secret();
+        let signer = Signer::from_secret(&secret).unwrap();
+        let tx = Transaction {
+            source_account: signer.muxed(),
+            fee: 100_000,
+            seq_num: SequenceNumber(42),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: VecM::try_from(vec![invoke_contract_op(
+                POOL,
+                "bad_debt",
+                vec![address(signer.address()).unwrap()],
+            )
+            .unwrap()])
+            .unwrap(),
+            ext: TransactionExt::V0,
+        };
+        let network = Network::testnet();
+        let TransactionEnvelope::Tx(inner) = signer.sign(&tx, &network).unwrap() else {
+            panic!("expected a v1 envelope");
+        };
+        let outer_fee: i64 = 6_900_116_850;
+        assert!(outer_fee > i64::from(u32::MAX));
+        let envelope = signer.sign_fee_bump(inner, outer_fee, &network).unwrap();
+        let TransactionEnvelope::TxFeeBump(fb) = &envelope else {
+            panic!("expected a fee-bump envelope");
+        };
+        assert_eq!(fb.tx.fee, outer_fee);
+        assert_eq!(fb.signatures.len(), 1);
+        let public = key.verifying_key().to_bytes();
+        assert_eq!(fb.signatures[0].hint.0, public[28..32]);
+        let hash = fb.tx.hash(network.id).unwrap();
+        let bytes: [u8; 64] = fb.signatures[0].signature.0.as_slice().try_into().unwrap();
+        let signature = ed25519_dalek::Signature::from_bytes(&bytes);
+        VerifyingKey::from_bytes(&public)
+            .unwrap()
+            .verify_strict(&hash, &signature)
+            .unwrap();
+        assert_eq!(envelope.hash(network.id).unwrap(), hash);
+        assert_ne!(hash, tx.hash(network.id).unwrap());
     }
 }

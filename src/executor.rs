@@ -78,6 +78,9 @@ pub struct FillPlan {
     /// Recorded on the fill: at the end of the ramp `draft.to_fill.bid` is
     /// empty and cannot name it.
     pub bid_asset: Option<String>,
+    /// Optional per-fill override of `TxConfig::poll_ledgers` (e.g. `Some(1)`
+    /// in the critical block 190–205 window or during fee escalation).
+    pub poll_ledgers: Option<u32>,
 }
 
 /// One fill this executor recorded, whether or not it was sent: the row it
@@ -698,6 +701,7 @@ impl<'a> Executor<'a> {
                 priority: plan.priority,
                 label: format!("fill {} on {}", plan.user, plan.pool),
                 retries: FILL_RETRIES,
+                poll_ledgers: plan.poll_ledgers,
             },
         )
         .await;
@@ -1021,6 +1025,7 @@ impl<'a> Executor<'a> {
                 priority: Priority::Normal,
                 label: format!("unwind {pool}"),
                 retries: UNWIND_RETRIES,
+                poll_ledgers: None,
             },
         )
         .await;
@@ -1185,6 +1190,7 @@ mod tests {
             draft: draft(),
             priority,
             bid_asset: None,
+            poll_ledgers: None,
         }
     }
 

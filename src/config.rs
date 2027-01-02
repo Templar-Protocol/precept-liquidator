@@ -573,6 +573,9 @@ pub struct ChainConfig {
     pub base_fee: u32,
     /// Inclusion-fee floor for a high-priority transaction, in stroops.
     pub high_fee: u32,
+    /// Hard ceiling on total fee (plain or CAP-15 fee-bump outer fee) for
+    /// escalated submissions, in stroops. Bounds surge-pricing griefing.
+    pub max_fee_stroops: i64,
     /// How many ledgers a submitted transaction stays valid and is polled for.
     pub tx_poll_ledgers: u32,
 }
@@ -585,6 +588,7 @@ impl std::fmt::Debug for ChainConfig {
             .field("rpc_api_key", &self.rpc_api_key)
             .field("base_fee", &self.base_fee)
             .field("high_fee", &self.high_fee)
+            .field("max_fee_stroops", &self.max_fee_stroops)
             .field("tx_poll_ledgers", &self.tx_poll_ledgers)
             .finish()
     }
@@ -766,6 +770,19 @@ pub struct ServiceConfig {
     /// Selling seized collateral back to the bid asset through Precept's
     /// swaps API. Disabled unless `SWAP_ENABLED=true`.
     pub swap: SwapConfig,
+    /// Multiplier applied per consecutive `TxOutcome::Expired` on an auction
+    /// fill when escalating inclusion fees (capped by `chain.max_fee_stroops`).
+    pub fee_escalation_factor: u32,
+    /// Per-op inclusion-fee margin (stroops) added above an observed
+    /// conflicting footprint-lock transaction's per-op bid.
+    pub conflict_outbid_margin: i64,
+    /// Open user-liquidation auction age threshold (ledgers) above which a
+    /// `Severity::High` `AuctionAging` alert fires (default 190).
+    pub auction_age_alert_ledgers: u32,
+    /// Declared-instruction threshold above which a non-pool transaction
+    /// declaring a monitored pool's `Auction` or `Positions` key in
+    /// `footprint.read_write` triggers `FootprintLockDetected` (default 100M).
+    pub footprint_lock_min_instructions: u32,
 }
 
 /// Collateral-to-bid swaps after a fill. Disabled by default, and a dry
@@ -858,6 +875,58 @@ pub struct Args {
     /// Inclusion-fee floor for high-priority transactions, in stroops.
     #[arg(long, env = "HIGH_FEE", default_value_t = 10_000)]
     pub high_fee: u32,
+
+    /// Hard ceiling on total transaction fee (plain or fee-bump outer fee)
+    /// for escalated submissions, in stroops. Defaults to 50 XLM
+    /// (500_000_000 stroops) to bound surge-pricing griefing.
+    #[arg(
+        long,
+        env = "MAX_FEE_STROOPS",
+        default_value_t = crate::chain::tx::DEFAULT_MAX_FEE_STROOPS,
+        value_parser = clap::value_parser!(i64).range(100..),
+    )]
+    pub max_fee_stroops: i64,
+
+    /// Multiplier applied per consecutive expired fill when escalating
+    /// inclusion fees (capped by `MAX_FEE_STROOPS`).
+    #[arg(
+        long,
+        env = "FEE_ESCALATION_FACTOR",
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u32).range(1..=100),
+    )]
+    pub fee_escalation_factor: u32,
+
+    /// Per-op inclusion-fee margin (stroops) added on top of an observed
+    /// conflicting footprint-lock transaction's per-op bid.
+    #[arg(
+        long,
+        env = "CONFLICT_OUTBID_MARGIN",
+        default_value_t = 100_000,
+        value_parser = clap::value_parser!(i64).range(1..),
+    )]
+    pub conflict_outbid_margin: i64,
+
+    /// Open user-liquidation auction age threshold (ledgers) above which a
+    /// `Severity::High` alert fires (default 190, before block-200 bid decay).
+    #[arg(
+        long,
+        env = "AUCTION_AGE_ALERT_LEDGERS",
+        default_value_t = crate::censorship::DEFAULT_AUCTION_AGE_ALERT_LEDGERS,
+        value_parser = clap::value_parser!(u32).range(1..=500),
+    )]
+    pub auction_age_alert_ledgers: u32,
+
+    /// Declared-instruction threshold above which a non-pool transaction
+    /// declaring a monitored pool's `Auction` or `Positions` key in
+    /// `footprint.read_write` triggers a `Severity::High` alert.
+    #[arg(
+        long,
+        env = "FOOTPRINT_LOCK_MIN_INSTRUCTIONS",
+        default_value_t = crate::censorship::DEFAULT_FOOTPRINT_LOCK_MIN_INSTRUCTIONS,
+        value_parser = clap::value_parser!(u32).range(1..),
+    )]
+    pub footprint_lock_min_instructions: u32,
 
     /// Ledgers a submitted transaction stays valid and is polled for: at
     /// least 1 (the upper bound is exclusive), at most 100 000 (about six
@@ -1297,12 +1366,18 @@ impl Args {
                 ))
             }
         };
+        if self.max_fee_stroops < i64::from(self.high_fee) {
+            return Err(LiquidatorError::Config(
+                "MAX_FEE_STROOPS must be at least HIGH_FEE".to_string(),
+            ));
+        }
         Ok(ChainConfig {
             network_passphrase,
             rpc_url,
             rpc_api_key,
             base_fee: self.base_fee,
             high_fee: self.high_fee,
+            max_fee_stroops: self.max_fee_stroops,
             tx_poll_ledgers: self.tx_poll_ledgers,
         })
     }
@@ -1356,30 +1431,7 @@ impl Args {
         telegram_bot_token: Option<String>,
         swap_api_key: Option<String>,
     ) -> Result<ServiceConfig, LiquidatorError> {
-        let telegram_bot_token = telegram_bot_token.filter(|token| !token.is_empty());
-        let telegram_chat_id = self
-            .telegram_chat_id
-            .clone()
-            .filter(|chat_id| !chat_id.is_empty());
-        let telegram = match (telegram_chat_id, telegram_bot_token) {
-            (Some(chat_id), Some(token)) => Some(TelegramConfig {
-                token: Secret::new(token),
-                chat_id,
-                // Telegram's own host: see `TelegramConfig::base_url`.
-                base_url: None,
-            }),
-            (None, None) => None,
-            (Some(_), None) => {
-                return Err(LiquidatorError::Config(
-                    "TELEGRAM_CHAT_ID is set but TELEGRAM_BOT_TOKEN is not".to_string(),
-                ))
-            }
-            (None, Some(_)) => {
-                return Err(LiquidatorError::Config(
-                    "TELEGRAM_BOT_TOKEN is set but TELEGRAM_CHAT_ID is not".to_string(),
-                ))
-            }
-        };
+        let telegram = self.telegram_config(telegram_bot_token)?;
         let swap = self.swap_config(swap_api_key)?;
         let chain = self.chain_with_secret(rpc_api_key)?;
         let database_url = database_url
@@ -1458,7 +1510,37 @@ impl Args {
             http,
             telegram,
             swap,
+            fee_escalation_factor: self.fee_escalation_factor,
+            conflict_outbid_margin: self.conflict_outbid_margin,
+            auction_age_alert_ledgers: self.auction_age_alert_ledgers,
+            footprint_lock_min_instructions: self.footprint_lock_min_instructions,
         })
+    }
+
+    fn telegram_config(
+        &self,
+        telegram_bot_token: Option<String>,
+    ) -> Result<Option<TelegramConfig>, LiquidatorError> {
+        let telegram_bot_token = telegram_bot_token.filter(|token| !token.is_empty());
+        let telegram_chat_id = self
+            .telegram_chat_id
+            .clone()
+            .filter(|chat_id| !chat_id.is_empty());
+        match (telegram_chat_id, telegram_bot_token) {
+            (Some(chat_id), Some(token)) => Ok(Some(TelegramConfig {
+                token: Secret::new(token),
+                chat_id,
+                // Telegram's own host: see `TelegramConfig::base_url`.
+                base_url: None,
+            })),
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(LiquidatorError::Config(
+                "TELEGRAM_CHAT_ID is set but TELEGRAM_BOT_TOKEN is not".to_string(),
+            )),
+            (None, Some(_)) => Err(LiquidatorError::Config(
+                "TELEGRAM_BOT_TOKEN is set but TELEGRAM_CHAT_ID is not".to_string(),
+            )),
+        }
     }
 
     /// The collateral-swap settings. The key is required only when the

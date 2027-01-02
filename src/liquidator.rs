@@ -53,6 +53,7 @@
 //! `docs/specs/2026-09-04-precept-liquidator-bot-design.md`.
 
 pub mod auctioneer;
+pub mod censorship;
 pub mod chain;
 pub mod config;
 pub mod executor;

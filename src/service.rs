@@ -130,6 +130,10 @@ use tokio::task::JoinSet;
 use crate::auctioneer::{
     ActOutcome, Auctioneer, AuctioneerConfig, AuctioneerError, CreationOutcome, PriceWatch,
 };
+use crate::censorship::{
+    CensorshipConfig, CensorshipMonitor, ConflictTracker, MonitorState,
+    DEFAULT_CONFLICT_TTL_LEDGERS,
+};
 use crate::chain::pool::{PoolReader, PoolSnapshot};
 use crate::chain::rpc::RpcClient;
 use crate::chain::xdr::{PoolEvent, PoolStatus};
@@ -139,7 +143,7 @@ use crate::config::{
     SigningKeys, SwapConfig, TelegramConfig,
 };
 use crate::executor::Executor;
-use crate::filler::{Filler, FillerConfig, FillerState};
+use crate::filler::{FeeEscalationPolicy, Filler, FillerConfig, FillerState};
 use crate::http::{self, HttpState};
 use crate::inventory::Inventory;
 use crate::ledger::{heartbeat_while, LedgerPoller, LedgerTick, PollerConfig, PollerMessage};
@@ -2845,8 +2849,53 @@ fn spawn_eligibility_watch(
 /// shared with the pollers and the watchdog: both are built there, before
 /// the first task that reports or records through them, and handed in here
 /// rather than constructed per task — the dedup the notifier's cooldown
-/// rests on is keyed by `(pool, account, kind)` and a gauge means nothing
-/// split across recorders.
+/// Spawns the near-real-time censorship monitor on `tick_rx`, running in
+/// both trading and `ALERT_ONLY` modes: alerts on open auctions aging past
+/// `auction_age_alert_ledgers` (> +190) and scans newly closed ledgers via
+/// `getTransactions` for high-instruction (> 100M) non-pool transactions
+/// declaring any monitored pool's `Auction` or `Positions` key in
+/// `footprint.read_write`. Populates `conflicts` so the filler escalates
+/// bids immediately on the next ledger.
+#[allow(clippy::too_many_arguments)]
+fn spawn_censorship_monitor(
+    tasks: &mut JoinSet<Result<(), LiquidatorError>>,
+    rpc: &RpcClient,
+    store: &Store,
+    pools: Vec<String>,
+    config: CensorshipConfig,
+    conflicts: Arc<ConflictTracker>,
+    notifier: Arc<Notifier>,
+    metrics: Arc<Metrics>,
+    mut tick_rx: watch::Receiver<LedgerTick>,
+    shutdown: &watch::Receiver<bool>,
+) {
+    let rpc = rpc.clone();
+    let store = store.clone();
+    let shutdown = shutdown.clone();
+    tasks.spawn(async move {
+        let monitor =
+            CensorshipMonitor::new(&rpc, &store, pools, config, conflicts, notifier, metrics);
+        let mut state = MonitorState::default();
+        while tick_rx.changed().await.is_ok() {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let tick = *tick_rx.borrow_and_update();
+            let summary = monitor.tick(&mut state, tick).await?;
+            if summary.aging_auctions > 0 || summary.footprint_locks > 0 {
+                tracing::warn!(
+                    ledger = tick.sequence,
+                    aging_auctions = summary.aging_auctions,
+                    footprint_locks = summary.footprint_locks,
+                    transactions_scanned = summary.transactions_scanned,
+                    "censorship monitor detected active risk signal"
+                );
+            }
+        }
+        Ok(())
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_filler(
     tasks: &mut JoinSet<Result<(), LiquidatorError>>,
@@ -2854,6 +2903,8 @@ fn spawn_filler(
     store: &Store,
     signing: &SigningContext,
     config: FillerConfig,
+    escalation: FeeEscalationPolicy,
+    conflicts: Arc<ConflictTracker>,
     pools: Vec<PoolConfig>,
     xlm_fee_reserve: u64,
     startup_delay_ledgers: u32,
@@ -2888,7 +2939,9 @@ fn spawn_filler(
             inventory,
             notifier.clone(),
             metrics,
-        );
+        )
+        .with_fee_escalation(escalation)
+        .with_conflicts(conflicts);
         if swap.enabled {
             let engine = SwapEngine::try_new(
                 &swap,
@@ -3263,6 +3316,31 @@ impl Service {
             poller_config,
             &shutdown_rx,
         );
+        let conflicts = Arc::new(ConflictTracker::new());
+        let censorship_config = CensorshipConfig {
+            auction_age_alert_ledgers: config.auction_age_alert_ledgers,
+            footprint_lock_min_instructions: config.footprint_lock_min_instructions,
+            conflict_ttl_ledgers: DEFAULT_CONFLICT_TTL_LEDGERS,
+        };
+        spawn_censorship_monitor(
+            &mut tasks,
+            &rpc,
+            &store,
+            pool_addresses.clone(),
+            censorship_config,
+            Arc::clone(&conflicts),
+            Arc::clone(&notifier),
+            Arc::clone(&metrics),
+            tick_rx.clone(),
+            &shutdown_rx,
+        );
+        let escalation_policy = FeeEscalationPolicy {
+            high_fee: config.chain.high_fee,
+            max_fee_stroops: config.chain.max_fee_stroops,
+            expiry_escalation_factor: config.fee_escalation_factor,
+            conflict_outbid_margin: config.conflict_outbid_margin,
+            conflict_ttl_ledgers: DEFAULT_CONFLICT_TTL_LEDGERS,
+        };
         let trading = start_trading_tasks(&config, || {
             let queues = spawn_queues(&mut tasks, &rpc, &signing, config.dry_run, &shutdown_rx);
             spawn_auctioneer(
@@ -3287,6 +3365,8 @@ impl Service {
                 &store,
                 &signing,
                 filler_config,
+                escalation_policy,
+                Arc::clone(&conflicts),
                 config.pools.clone(),
                 config.xlm_fee_reserve,
                 config.startup_delay_ledgers,
@@ -8488,6 +8568,7 @@ mod tests {
                 rpc_api_key: None,
                 base_fee: 100,
                 high_fee: 200,
+                max_fee_stroops: crate::chain::tx::DEFAULT_MAX_FEE_STROOPS,
                 tx_poll_ledgers: 3,
             },
             database_url: Secret::new("postgres://unused"),
@@ -8532,6 +8613,11 @@ mod tests {
                 min_value_usd: 0,
                 dry_run,
             },
+            fee_escalation_factor: 4,
+            conflict_outbid_margin: 100_000,
+            auction_age_alert_ledgers: crate::censorship::DEFAULT_AUCTION_AGE_ALERT_LEDGERS,
+            footprint_lock_min_instructions:
+                crate::censorship::DEFAULT_FOOTPRINT_LOCK_MIN_INSTRUCTIONS,
         }
     }
 

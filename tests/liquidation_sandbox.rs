@@ -210,6 +210,7 @@ async fn liquidation() {
         rpc_api_key: None,
         base_fee: 5_000,
         high_fee: 10_000,
+        max_fee_stroops: precept_liquidator::chain::tx::DEFAULT_MAX_FEE_STROOPS,
         tx_poll_ledgers: 30,
     };
     let rpc = match RpcClient::from_config(&chain) {
@@ -561,6 +562,7 @@ async fn check_config() {
         rpc_api_key: None,
         base_fee: 5_000,
         high_fee: 10_000,
+        max_fee_stroops: precept_liquidator::chain::tx::DEFAULT_MAX_FEE_STROOPS,
         tx_poll_ledgers: 30,
     };
     let rpc = match RpcClient::from_config(&chain) {
@@ -1154,6 +1156,7 @@ async fn dry_run() {
         rpc_api_key: None,
         base_fee: 5_000,
         high_fee: 10_000,
+        max_fee_stroops: precept_liquidator::chain::tx::DEFAULT_MAX_FEE_STROOPS,
         tx_poll_ledgers: 30,
     };
     let rpc = match RpcClient::from_config(&chain) {
@@ -1503,6 +1506,7 @@ async fn unwind_repay() {
         rpc_api_key: None,
         base_fee: 5_000,
         high_fee: 10_000,
+        max_fee_stroops: precept_liquidator::chain::tx::DEFAULT_MAX_FEE_STROOPS,
         tx_poll_ledgers: 30,
     };
     let rpc = match RpcClient::from_config(&chain) {
@@ -1867,6 +1871,7 @@ async fn restart_adopt() {
         rpc_api_key: None,
         base_fee: 5_000,
         high_fee: 10_000,
+        max_fee_stroops: precept_liquidator::chain::tx::DEFAULT_MAX_FEE_STROOPS,
         tx_poll_ledgers: 30,
     };
     let rpc = match RpcClient::from_config(&chain) {
@@ -2007,6 +2012,7 @@ async fn free_fill_default() {
         rpc_api_key: None,
         base_fee: 5_000,
         high_fee: 10_000,
+        max_fee_stroops: precept_liquidator::chain::tx::DEFAULT_MAX_FEE_STROOPS,
         tx_poll_ledgers: 30,
     };
     let rpc = match RpcClient::from_config(&chain) {

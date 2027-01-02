@@ -89,7 +89,12 @@ it", for the conversion.
 | `RPC_API_KEY_HEADER` | unset | The header name the key is sent under. Validated as a well-formed HTTP header name. |
 | `BASE_FEE` | `5000` | Inclusion-fee floor for normal-priority transactions, in stroops. |
 | `HIGH_FEE` | `10000` | Inclusion-fee floor for high-priority transactions, in stroops (see `HIGH_FEE_PROFIT_THRESHOLD` below). |
-| `TX_POLL_LEDGERS` | `3` | How many ledgers a submitted transaction stays valid and is polled for. At least 1, at most 100000. |
+| `MAX_FEE_STROOPS` | `500000000` | Hard ceiling on total transaction fee (plain or CAP-15 `FeeBumpTransaction` outer fee) for escalated submissions, in stroops (default 50 XLM). Bounds surge-pricing griefing; must be at least `HIGH_FEE`. |
+| `FEE_ESCALATION_FACTOR` | `4` | Multiplier applied per consecutive `TxOutcome::Expired` on an auction fill when escalating inclusion fees (capped by `MAX_FEE_STROOPS`). Range `1..=100`. |
+| `CONFLICT_OUTBID_MARGIN` | `100000` | Per-operation inclusion-fee margin (stroops) added on top of an observed conflicting footprint-lock transaction's per-op bid. At least `1`. |
+| `AUCTION_AGE_ALERT_LEDGERS` | `190` | Open user-liquidation auction age threshold (ledgers) above which a `High`-severity `auction_aging` alert fires (before block-200 bid decay). Range `1..=500`. |
+| `FOOTPRINT_LOCK_MIN_INSTRUCTIONS` | `100000000` | Declared-instruction threshold above which a non-pool transaction declaring a monitored pool's `Auction` or `Positions` key in `footprint.read_write` triggers a `High`-severity `footprint_lock_detected` alert. At least `1`. |
+| `TX_POLL_LEDGERS` | `3` | How many ledgers a submitted transaction stays valid and is polled for. At least 1, at most 100000. Tightened automatically to 1 ledger in the critical block 190–205 window or while fee escalation is active. |
 
 `NETWORK=mainnet` resolves to `Public Global Stellar Network ; September
 2015`; `NETWORK=testnet` resolves to `Test SDF Network ; September 2015`.

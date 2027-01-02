@@ -47,6 +47,11 @@ use crate::config::ChainConfig;
 /// How long after building a transaction the network may still apply it.
 pub const TIME_BOUND_SECS: u64 = 300;
 
+/// Default hard ceiling on total transaction fee (including fee-bump outer
+/// fee), in stroops (50 XLM). Protects against surge-pricing griefing while
+/// remaining operator-tunable via `MAX_FEE_STROOPS`.
+pub const DEFAULT_MAX_FEE_STROOPS: i64 = 500_000_000;
+
 /// The fee and polling policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxConfig {
@@ -54,6 +59,10 @@ pub struct TxConfig {
     pub base_fee: u32,
     /// Inclusion-fee floor for a high-priority transaction, stroops.
     pub high_fee: u32,
+    /// Hard upper bound on total transaction fee (plain or fee-bump outer
+    /// fee) for escalated submissions, in stroops. Prevents surge-pricing
+    /// griefing from draining the filler wallet.
+    pub max_fee_stroops: i64,
     /// Ledgers a transaction stays valid; also the polling horizon.
     pub poll_ledgers: u32,
     /// Pause between `getTransaction` polls.
@@ -72,6 +81,7 @@ impl TxConfig {
         Self {
             base_fee,
             high_fee,
+            max_fee_stroops: DEFAULT_MAX_FEE_STROOPS.max(i64::from(high_fee)),
             poll_ledgers,
             poll_interval: Duration::from_secs(1),
             send_retry_pause: Duration::from_secs(1),
@@ -82,10 +92,18 @@ impl TxConfig {
         }
     }
 
+    /// Overrides the hard total-fee ceiling for escalated submissions.
+    #[must_use]
+    pub fn with_max_fee_stroops(mut self, max_fee_stroops: i64) -> Self {
+        self.max_fee_stroops = max_fee_stroops;
+        self
+    }
+
     /// From validated configuration.
     #[must_use]
     pub fn from_config(config: &ChainConfig) -> Self {
         Self::new(config.base_fee, config.high_fee, config.tx_poll_ledgers)
+            .with_max_fee_stroops(config.max_fee_stroops)
     }
 }
 
@@ -96,6 +114,11 @@ pub enum Priority {
     Normal,
     /// p90, floored at `high_fee`: a fill worth paying to land first.
     High,
+    /// Escalated per-operation inclusion-fee bid in stroops (`i64`),
+    /// floored at `High` and strictly capped by `TxConfig::max_fee_stroops`.
+    /// Automatically wraps in a CAP-15 `FeeBumpTransaction` when beating
+    /// `u32::MAX` (~429.5 XLM/op) requires an `i64` outer fee.
+    Escalated(i64),
 }
 
 /// The ledgers a transaction may be applied in: `min_ledger` inclusive (the
@@ -158,8 +181,9 @@ pub struct Prepared {
     /// before it, and a `NOT_FOUND` only proves the transaction expired
     /// when the RPC's retention still reaches back that far.
     pub window: LedgerWindow,
-    /// The total fee: inclusion plus resource.
-    pub fee: u32,
+    /// The total max fee on the outer envelope (plain `u32` widened to `i64`,
+    /// or `FeeBumpTransaction.fee` in stroops).
+    pub fee: i64,
     /// The resource fee the simulation asked for.
     pub resource_fee: i64,
 }
@@ -299,13 +323,17 @@ impl<'a> Submitter<'a> {
         self.signer.address()
     }
 
-    /// The fee policy: p70 floored at `base_fee`, or p90 floored at
-    /// `high_fee` for a high-priority transaction.
+    /// The per-operation inclusion-fee bid in stroops (`i64`): p70 floored
+    /// at `base_fee`, p90 floored at `high_fee`, or an `Escalated` bid
+    /// floored at the `High` tier (later capped by `max_fee_stroops` when
+    /// assembling the envelope).
     #[must_use]
-    pub fn inclusion_fee(&self, fees: &FeeStats, priority: Priority) -> u32 {
+    pub fn inclusion_fee(&self, fees: &FeeStats, priority: Priority) -> i64 {
+        let high = i64::from(fees.soroban_percentile_90.max(self.config.high_fee));
         match priority {
-            Priority::Normal => fees.soroban_percentile_70.max(self.config.base_fee),
-            Priority::High => fees.soroban_percentile_90.max(self.config.high_fee),
+            Priority::Normal => i64::from(fees.soroban_percentile_70.max(self.config.base_fee)),
+            Priority::High => high,
+            Priority::Escalated(bid) => bid.max(high),
         }
     }
 
@@ -314,16 +342,17 @@ impl<'a> Submitter<'a> {
     /// the transaction cannot be applied before the ledger it was built
     /// from; `max_ledger` is exclusive. Returns the window alongside the
     /// transaction.
-    fn unsigned(
+    fn unsigned_with_poll(
         &self,
         operation: Operation,
         sequence: i64,
         latest_ledger: u32,
         fee: u32,
+        poll_ledgers: u32,
     ) -> Result<(Transaction, LedgerWindow), ChainError> {
         let now = unix_now()?;
         let max_ledger = latest_ledger
-            .checked_add(self.config.poll_ledgers)
+            .checked_add(poll_ledgers)
             .and_then(|ledger| ledger.checked_add(1))
             .ok_or(ChainError::Config("the ledger bound overflows u32"))?;
         // `max_ledger = latest_ledger + poll_ledgers + 1 > latest_ledger`
@@ -357,6 +386,22 @@ impl<'a> Submitter<'a> {
             ext: TransactionExt::V0,
         };
         Ok((tx, window))
+    }
+
+    fn unsigned(
+        &self,
+        operation: Operation,
+        sequence: i64,
+        latest_ledger: u32,
+        fee: u32,
+    ) -> Result<(Transaction, LedgerWindow), ChainError> {
+        self.unsigned_with_poll(
+            operation,
+            sequence,
+            latest_ledger,
+            fee,
+            self.config.poll_ledgers,
+        )
     }
 
     /// Simulates `operation` as the signer at `sequence`. A refusal is
@@ -439,7 +484,7 @@ impl<'a> Submitter<'a> {
             hash,
             sequence,
             window,
-            fee,
+            fee: i64::from(fee),
             resource_fee: preamble.min_resource_fee,
         };
         match self.send(&prepared).await {
@@ -471,6 +516,86 @@ impl<'a> Submitter<'a> {
         }
     }
 
+    /// Signs `tx` into either a plain v1 envelope or — when `priority` is
+    /// [Priority::Escalated] and beating `u32::MAX` per operation requires an
+    /// `i64` fee within `max_fee_stroops` — a CAP-15 `FeeBumpTransaction`.
+    fn sign_for_priority(
+        &self,
+        tx: Transaction,
+        call: &SimulatedCall,
+        priority: Priority,
+        desired_per_op: i64,
+    ) -> Result<(TransactionEnvelope, i64), ChainError> {
+        let resource_fee = call.min_resource_fee;
+        if resource_fee < 0 {
+            return Err(ChainError::Shape(format!(
+                "simulation returned negative resource fee {resource_fee}"
+            )));
+        }
+        match priority {
+            Priority::Normal | Priority::High => {
+                let inc = u32::try_from(desired_per_op).map_err(|_| {
+                    ChainError::Shape(format!("inclusion fee {desired_per_op} does not fit u32"))
+                })?;
+                let tx = Self::assemble(tx, call, inc)?;
+                let fee = i64::from(tx.fee);
+                let envelope = self.signer.sign(&tx, self.network)?;
+                Ok((envelope, fee))
+            }
+            Priority::Escalated(_) => {
+                let cap = self
+                    .config
+                    .max_fee_stroops
+                    .max(resource_fee.saturating_add(100));
+                let desired_plain = desired_per_op.saturating_add(resource_fee);
+                let max_plain_per_op = i64::from(u32::MAX).saturating_sub(resource_fee);
+
+                // A CAP-15 FeeBumpTransaction counts as 2 operations (1 inner
+                // op + wrapper), so its effective per-op bid is
+                // `(outer_fee - resource_fee) / 2`. Only wrap in a fee-bump
+                // when both the desired bid and the capped fee-bump per-op bid
+                // strictly exceed what a plain `u32::MAX` tx achieves; below
+                // that threshold a plain tx bids higher per op at half the
+                // surge-pricing exposure.
+                let capped_outer = desired_per_op
+                    .saturating_mul(2)
+                    .saturating_add(resource_fee)
+                    .min(cap);
+                let fee_bump_per_op = capped_outer.saturating_sub(resource_fee) / 2;
+
+                if desired_plain > i64::from(u32::MAX) && fee_bump_per_op > max_plain_per_op {
+                    // Inner tx carries a modest valid inclusion fee so CAP-15's
+                    // `outer_per_op >= inner_per_op` always holds.
+                    let inner_inclusion = self.config.high_fee.max(100);
+                    let inner_tx = Self::assemble(tx, call, inner_inclusion)?;
+                    let TransactionEnvelope::Tx(inner_v1) =
+                        self.signer.sign(&inner_tx, self.network)?
+                    else {
+                        return Err(ChainError::Shape(
+                            "signer did not return a v1 envelope for fee-bump inner tx".to_string(),
+                        ));
+                    };
+                    let envelope =
+                        self.signer
+                            .sign_fee_bump(inner_v1, capped_outer, self.network)?;
+                    Ok((envelope, capped_outer))
+                } else {
+                    let capped_plain = desired_plain.min(cap).min(i64::from(u32::MAX));
+                    let plain_inc = u32::try_from(capped_plain.saturating_sub(resource_fee))
+                        .map_err(|_| {
+                            ChainError::Shape(format!(
+                                "capped plain inclusion fee for total {capped_plain} does not fit u32"
+                            ))
+                        })?;
+                    let tx = Self::assemble(tx, call, plain_inc)?;
+                    let fee = i64::from(tx.fee);
+                    let envelope = self.signer.sign(&tx, self.network)?;
+                    Ok((envelope, fee))
+                }
+            }
+        }
+    }
+
     /// Steps 1 to 6 of the write path: sequence, build, simulate (restoring
     /// archived entries first when the simulation says so, then simulating
     /// again), assemble, fee, sign.
@@ -479,9 +604,21 @@ impl<'a> Submitter<'a> {
         operation: Operation,
         priority: Priority,
     ) -> Result<Prepared, ChainError> {
+        self.prepare_with_poll(operation, priority, None).await
+    }
+
+    /// Like [Self::prepare], optionally overriding `TxConfig::poll_ledgers`
+    /// (for example `Some(1)` in the critical auction block 190–205 window).
+    pub async fn prepare_with_poll(
+        &self,
+        operation: Operation,
+        priority: Priority,
+        poll_ledgers: Option<u32>,
+    ) -> Result<Prepared, ChainError> {
+        let poll = poll_ledgers.unwrap_or(self.config.poll_ledgers).max(1);
         let account = self.rpc.account(self.signer.address()).await?;
         let fees = self.rpc.fee_stats().await?;
-        let inclusion = self.inclusion_fee(&fees, priority);
+        let desired_per_op = self.inclusion_fee(&fees, priority);
         let mut sequence = account
             .sequence
             .checked_add(1)
@@ -490,7 +627,9 @@ impl<'a> Submitter<'a> {
             .simulate_call(&operation, sequence, account.latest_ledger)
             .await?;
         if let Some(preamble) = call.restore.take() {
-            self.restore(preamble, sequence, latest_ledger, inclusion)
+            let restore_inc = u32::try_from(desired_per_op.min(i64::from(self.config.high_fee)))
+                .unwrap_or(self.config.high_fee);
+            self.restore(preamble, sequence, latest_ledger, restore_inc)
                 .await?;
             sequence = sequence.checked_add(1).ok_or_else(|| {
                 ChainError::Shape("the account sequence overflows i64".to_string())
@@ -504,16 +643,15 @@ impl<'a> Submitter<'a> {
                 ));
             }
         }
-        let (tx, window) = self.unsigned(operation, sequence, latest_ledger, 0)?;
-        let tx = Self::assemble(tx, &call, inclusion)?;
-        let envelope = self.signer.sign(&tx, self.network)?;
+        let (tx, window) = self.unsigned_with_poll(operation, sequence, latest_ledger, 0, poll)?;
+        let (envelope, fee) = self.sign_for_priority(tx, &call, priority, desired_per_op)?;
         let hash = TxHash(envelope.hash(self.network.id).map_err(XdrError::Xdr)?);
         Ok(Prepared {
             envelope,
             hash,
             sequence,
             window,
-            fee: tx.fee,
+            fee,
             resource_fee: call.min_resource_fee,
         })
     }
@@ -935,7 +1073,7 @@ mod tests {
         assert_eq!(v1.signatures.len(), 1);
         assert_eq!(v1.tx.seq_num.0, 42);
         assert_eq!(v1.tx.source_account, signer.muxed());
-        assert_eq!(v1.tx.fee, prepared.fee);
+        assert_eq!(i64::from(v1.tx.fee), prepared.fee);
         let Preconditions::V2(cond) = &v1.tx.cond else {
             panic!("v2 preconditions")
         };
@@ -1624,5 +1762,73 @@ mod tests {
         assert_eq!(sent.fee, 10_000 + 300);
         assert_eq!(rpc.calls("getTransaction")[0]["hash"], hash.to_hex());
         assert_eq!(rpc.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn escalated_above_u32_wraps_in_fee_bump_and_respects_griefing_cap() {
+        let rpc = ScriptedRpc::start().await;
+        // 1. Desired per-op bid 500 XLM (5_000_000_000) with cap 1_200 XLM ->
+        //    outer fee-bump = 2 * 500 XLM + 300 resource = 10_000_000_300 stroops.
+        script_account(&rpc, 41, 100);
+        script_fees(&rpc, 200, 200);
+        script_simulation(&rpc, 300, 100, None);
+        // 2. Desired per-op bid 50_000 XLM with same 1_200 XLM cap ->
+        //    strictly capped at 1_200 XLM (12_000_000_000 stroops)!
+        script_account(&rpc, 42, 101);
+        script_fees(&rpc, 200, 200);
+        script_simulation(&rpc, 300, 101, None);
+
+        let client = RpcClient::new(&rpc.url(), None).unwrap();
+        let (network, signer) = (Network::testnet(), signer());
+        let cap: i64 = 12_000_000_000; // 1_200 XLM
+        let submitter = Submitter::new(
+            &client,
+            &network,
+            &signer,
+            config().with_max_fee_stroops(cap),
+        );
+
+        let p1 = submitter
+            .prepare_with_poll(operation(), Priority::Escalated(5_000_000_000), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(p1.fee, 10_000_000_300);
+        assert_eq!(p1.window.min_ledger(), 100);
+        assert_eq!(p1.window.max_ledger(), 102);
+        let TransactionEnvelope::TxFeeBump(fb1) = &p1.envelope else {
+            panic!("expected TxFeeBump envelope when escalated > u32::MAX");
+        };
+        assert_eq!(fb1.tx.fee, 10_000_000_300);
+        assert_eq!(p1.hash.0, fb1.tx.hash(network.id).unwrap());
+
+        let p2 = submitter
+            .prepare_with_poll(operation(), Priority::Escalated(500_000_000_000), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(p2.fee, cap);
+        let TransactionEnvelope::TxFeeBump(fb2) = &p2.envelope else {
+            panic!("expected capped TxFeeBump envelope");
+        };
+        assert_eq!(fb2.tx.fee, cap);
+        assert_eq!(rpc.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn escalated_below_u32_stays_plain_tx_and_caps_at_max_fee_stroops() {
+        let rpc = ScriptedRpc::start().await;
+        script_account(&rpc, 41, 100);
+        script_fees(&rpc, 200, 200);
+        script_simulation(&rpc, 300, 100, None);
+        let client = RpcClient::new(&rpc.url(), None).unwrap();
+        let (network, signer) = (Network::testnet(), signer());
+        // Default cap is 50 XLM (500_000_000 stroops).
+        let submitter = Submitter::new(&client, &network, &signer, config());
+        let p = submitter
+            .prepare_with_poll(operation(), Priority::Escalated(9_000_000_000), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(p.fee, DEFAULT_MAX_FEE_STROOPS);
+        assert!(matches!(p.envelope, TransactionEnvelope::Tx(_)));
+        assert_eq!(p.window.max_ledger(), 102);
     }
 }

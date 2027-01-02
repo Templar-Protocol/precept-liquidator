@@ -778,6 +778,7 @@ impl SwapEngine {
                 priority: Priority::Normal,
                 label: format!("swap {} to {}", row.asset_in, row.asset_out),
                 retries: SWAP_RETRIES,
+                poll_ledgers: None,
             })
             .await;
         if may_have_sent(&outcome) {

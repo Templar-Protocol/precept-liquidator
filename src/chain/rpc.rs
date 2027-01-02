@@ -115,6 +115,8 @@ pub struct LatestLedger {
 
 /// The RPC's cap on keys per `getLedgerEntries` call.
 const ENTRY_BATCH: usize = 200;
+/// The RPC's cap on transactions per `getTransactions` page.
+const TRANSACTIONS_LIMIT_MAX: u32 = 10_000;
 /// The RPC's cap on contract ids per event filter, and on filters per call.
 const IDS_PER_FILTER: usize = 5;
 const FILTERS_PER_CALL: usize = 5;
@@ -252,6 +254,56 @@ struct RawEvent {
 /// The value of `RawEvent::in_successful_contract_call` when the RPC omits it.
 fn successful_call() -> bool {
     true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTransactions {
+    latest_ledger: u32,
+    #[serde(default)]
+    oldest_ledger: u32,
+    cursor: Option<String>,
+    #[serde(default)]
+    transactions: Vec<RawTransactionRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTransactionRecord {
+    ledger: u32,
+    tx_hash: String,
+    status: String,
+    #[serde(default)]
+    fee_bump: bool,
+    envelope_xdr: String,
+}
+
+/// One transaction returned by `getTransactions`, envelope decoded.
+#[derive(Debug, Clone)]
+pub struct TransactionRecord {
+    /// Ledger the transaction closed in.
+    pub ledger: u32,
+    /// Transaction hash.
+    pub tx_hash: TxHash,
+    /// RPC status string (`"SUCCESS"` or `"FAILED"`).
+    pub status: String,
+    /// Whether the outer envelope is a fee-bump transaction.
+    pub fee_bump: bool,
+    /// Decoded transaction envelope.
+    pub envelope: TransactionEnvelope,
+}
+
+/// One page of `getTransactions`.
+#[derive(Debug, Clone)]
+pub struct TransactionsPage {
+    /// Latest ledger known to the RPC.
+    pub latest_ledger: u32,
+    /// Oldest ledger retained by the RPC.
+    pub oldest_ledger: u32,
+    /// Pagination cursor for the next page, when present.
+    pub cursor: Option<String>,
+    /// Decoded transactions on this page.
+    pub transactions: Vec<TransactionRecord>,
 }
 
 /// One contract event, topics and value decoded.
@@ -521,6 +573,47 @@ impl RpcClient {
             latest_ledger: raw.latest_ledger,
             cursor: raw.cursor,
             events,
+        })
+    }
+
+    /// `getTransactions` from `start_ledger` or `cursor`: one page of closed
+    /// ledger transactions with decoded `TransactionEnvelope`s. Used by the
+    /// near-real-time footprint-lock censorship monitor.
+    pub async fn transactions(
+        &self,
+        start_ledger: Option<u32>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<TransactionsPage, ChainError> {
+        if limit == 0 || limit > TRANSACTIONS_LIMIT_MAX {
+            return Err(ChainError::Config("getTransactions limit is 1 to 10000"));
+        }
+        let mut params = json!({ "pagination": { "limit": limit } });
+        match (start_ledger, cursor) {
+            (Some(start), None) => params["startLedger"] = json!(start),
+            (None, Some(cursor)) => params["pagination"]["cursor"] = json!(cursor),
+            _ => {
+                return Err(ChainError::Config(
+                    "getTransactions needs a start ledger or a cursor, not both",
+                ))
+            }
+        }
+        let raw: RawTransactions = self.call("getTransactions", params).await?;
+        let mut transactions = Vec::with_capacity(raw.transactions.len());
+        for tx in raw.transactions {
+            transactions.push(TransactionRecord {
+                ledger: tx.ledger,
+                tx_hash: TxHash::from_hex(&tx.tx_hash)?,
+                status: tx.status,
+                fee_bump: tx.fee_bump,
+                envelope: from_base64(&tx.envelope_xdr)?,
+            });
+        }
+        Ok(TransactionsPage {
+            latest_ledger: raw.latest_ledger,
+            oldest_ledger: raw.oldest_ledger,
+            cursor: raw.cursor,
+            transactions,
         })
     }
 }
@@ -1037,6 +1130,7 @@ mod tests {
             )),
             base_fee: 5_000,
             high_fee: 10_000,
+            max_fee_stroops: crate::chain::tx::DEFAULT_MAX_FEE_STROOPS,
             tx_poll_ledgers: 3,
         };
         let client = RpcClient::from_config(&config).unwrap();
@@ -1660,5 +1754,49 @@ mod tests {
             panic!("expected failed");
         };
         assert_eq!(contract_error, Some(1207));
+    }
+
+    #[tokio::test]
+    async fn transactions_decodes_envelopes_and_pagination() {
+        let hash = TxHash([0xef; 32]);
+        let env = TransactionEnvelope::Tx(stellar_xdr::TransactionV1Envelope {
+            tx: stellar_xdr::Transaction {
+                source_account: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([1; 32])),
+                fee: 200,
+                seq_num: stellar_xdr::SequenceNumber(1),
+                cond: stellar_xdr::Preconditions::None,
+                memo: stellar_xdr::Memo::None,
+                operations: VecM::default(),
+                ext: stellar_xdr::TransactionExt::V0,
+            },
+            signatures: VecM::default(),
+        });
+        let rpc = ScriptedRpc::start().await;
+        rpc.expect(
+            "getTransactions",
+            json!({
+                "latestLedger": 66_308_175,
+                "oldestLedger": 66_180_000,
+                "cursor": "cur-1",
+                "transactions": [{
+                    "ledger": 66_308_171,
+                    "txHash": hash.to_hex(),
+                    "status": "SUCCESS",
+                    "feeBump": false,
+                    "envelopeXdr": encode::to_base64(&env).unwrap(),
+                }]
+            }),
+        );
+        let client = RpcClient::new(&rpc.url(), None).unwrap();
+        let page = client
+            .transactions(Some(66_308_171), None, 200)
+            .await
+            .unwrap();
+        assert_eq!(page.latest_ledger, 66_308_175);
+        assert_eq!(page.cursor.as_deref(), Some("cur-1"));
+        assert_eq!(page.transactions.len(), 1);
+        assert_eq!(page.transactions[0].tx_hash, hash);
+        assert_eq!(page.transactions[0].ledger, 66_308_171);
+        assert_eq!(rpc.calls("getTransactions")[0]["startLedger"], 66_308_171);
     }
 }

@@ -188,6 +188,8 @@ struct PoolRecord {
     users_tracked: Option<i64>,
     unvalued_users: Option<i64>,
     auctions_open: Option<usize>,
+    max_open_auction_age: Option<u32>,
+    fill_expiries: u64,
     seed_accounts_loaded: Option<usize>,
     last_successful_scan: Option<SystemTime>,
 }
@@ -208,6 +210,7 @@ struct Inner {
     loss_total: i128,
     reserved_inventory: BTreeMap<String, i128>,
     unwind_passes: u64,
+    footprint_locks: BTreeMap<(String, &'static str), u64>,
     notifications: BTreeMap<(NotificationKind, DeliveryLabel), u64>,
 }
 
@@ -222,6 +225,7 @@ impl Inner {
             loss_total: 0,
             reserved_inventory: BTreeMap::new(),
             unwind_passes: 0,
+            footprint_locks: BTreeMap::new(),
             notifications: BTreeMap::new(),
         }
     }
@@ -370,6 +374,34 @@ impl Metrics {
             .entry(pool.to_string())
             .or_default()
             .auctions_open = Some(count);
+    }
+
+    /// Records the maximum age in ledgers across open user-liquidation
+    /// auctions in `pool` (0 when none are open).
+    pub fn max_open_auction_age(&self, pool: &str, age_ledgers: u32) {
+        lock(&self.inner)
+            .pools
+            .entry(pool.to_string())
+            .or_default()
+            .max_open_auction_age = Some(age_ledgers);
+    }
+
+    /// Counts one fill transaction that expired without inclusion in `pool`.
+    pub fn fill_expired(&self, pool: &str) {
+        let mut inner = lock(&self.inner);
+        let record = inner.pools.entry(pool.to_string()).or_default();
+        record.fill_expiries = record.fill_expiries.saturating_add(1);
+    }
+
+    /// Counts one detected high-instruction non-pool `footprint.read_write`
+    /// lock targeting `pool` and `key_kind` (`"auction"` or `"positions"`).
+    pub fn footprint_lock_detected(&self, pool: &str, key_kind: &'static str) {
+        let mut inner = lock(&self.inner);
+        let slot = inner
+            .footprint_locks
+            .entry((pool.to_string(), key_kind))
+            .or_insert(0);
+        *slot = slot.saturating_add(1);
     }
 
     /// Records how many accounts this pool's seed pass loaded.
@@ -758,6 +790,53 @@ impl Metrics {
                     );
                 }
             }
+        }
+
+        header(
+            &mut out,
+            "max_open_auction_age_ledgers",
+            "Age in ledgers of the oldest open user-liquidation auction in a pool.",
+            "gauge",
+        );
+        for (pool, record) in &inner.pools {
+            if let Some(age) = record.max_open_auction_age {
+                let _ = writeln!(
+                    out,
+                    "{METRIC_PREFIX}max_open_auction_age_ledgers{{pool=\"{}\"}} {age}",
+                    escape_label(pool)
+                );
+            }
+        }
+
+        header(
+            &mut out,
+            "fill_expiries_total",
+            "Fill transactions that passed their ledger bound without inclusion, by pool.",
+            "counter",
+        );
+        for (pool, record) in &inner.pools {
+            if record.fill_expiries > 0 {
+                let _ = writeln!(
+                    out,
+                    "{METRIC_PREFIX}fill_expiries_total{{pool=\"{}\"}} {}",
+                    escape_label(pool),
+                    record.fill_expiries
+                );
+            }
+        }
+
+        header(
+            &mut out,
+            "footprint_locks_detected_total",
+            "High-instruction non-pool transactions declaring a monitored pool Auction or Positions key in footprint.read_write.",
+            "counter",
+        );
+        for ((pool, key_kind), count) in &inner.footprint_locks {
+            let _ = writeln!(
+                out,
+                "{METRIC_PREFIX}footprint_locks_detected_total{{pool=\"{}\",key_kind=\"{key_kind}\"}} {count}",
+                escape_label(pool)
+            );
         }
 
         header(

@@ -147,6 +147,18 @@ pub enum NotificationKind {
     /// claim whose outcome was never recorded is not retried at all.
     /// `account` is the asset.
     SwapFailed,
+    /// A fill transaction passed its ledger bound without ever being
+    /// included (`TxOutcome::Expired`), which is the primary symptom of
+    /// Soroban footprint-lock censorship or an underpriced inclusion bid.
+    FillExpired,
+    /// An open user-liquidation auction has aged past the alert threshold
+    /// (default `> +190` ledgers), approaching or entering the block
+    /// 200→400 bid-decay zone.
+    AuctionAging,
+    /// A high-instruction (`> 100M`) transaction invoking a non-pool
+    /// contract declared a monitored pool's `Auction` or `Positions` key in
+    /// `footprint.read_write` — a Soroban footprint-locking censorship signal.
+    FootprintLockDetected,
 }
 
 impl NotificationKind {
@@ -171,6 +183,9 @@ impl NotificationKind {
             Self::PositionApproaching => "position_approaching",
             Self::SwapSkipped => "swap_skipped",
             Self::SwapFailed => "swap_failed",
+            Self::FillExpired => "fill_expired",
+            Self::AuctionAging => "auction_aging",
+            Self::FootprintLockDetected => "footprint_lock_detected",
         }
     }
 
@@ -195,6 +210,9 @@ impl NotificationKind {
             "position_approaching" => Self::PositionApproaching,
             "swap_skipped" => Self::SwapSkipped,
             "swap_failed" => Self::SwapFailed,
+            "fill_expired" => Self::FillExpired,
+            "auction_aging" => Self::AuctionAging,
+            "footprint_lock_detected" => Self::FootprintLockDetected,
             _ => return None,
         })
     }
