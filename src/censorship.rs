@@ -738,7 +738,7 @@ mod tests {
         let channel = Arc::new(RecordingChannel::new(false));
         let notifier = Arc::new(Notifier::new(
             Box::new(Arc::clone(&channel)),
-            Duration::from_secs(60),
+            Duration::from_mins(1),
         ));
         let metrics = Arc::new(Metrics::new());
         let conflicts = Arc::new(ConflictTracker::new());

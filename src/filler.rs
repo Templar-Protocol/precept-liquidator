@@ -7531,7 +7531,7 @@ mod tests {
         let channel = Arc::new(harness::RecordingChannel::new(false));
         let notifier = Arc::new(Notifier::new(
             Box::new(Arc::clone(&channel)),
-            Duration::from_secs(60),
+            Duration::from_mins(1),
         ));
         let metrics = Arc::new(Metrics::new());
         let pools = vec![pool_config()];
